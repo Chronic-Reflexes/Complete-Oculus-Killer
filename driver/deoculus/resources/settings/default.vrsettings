@@ -1,0 +1,20 @@
+{
+	"driver_deoculus": {
+		"enable": true,
+		"edid_vid": 53822,
+		"edid_pid": 18,
+		"panel_width": 1440,
+		"panel_height": 2560,
+		"refresh_hz": 80.0,
+		"rotation": 90,
+		"swap_eyes": false,
+		"eye_height": 0.0,
+		"screen_follows_prox": true,
+		"frustum_margin": 1.0,
+		"use_measured_lens": true,
+		"slam_enabled": true,
+		"slam_cam_count": 2,
+		"distortion_mesh_resolution": 128,
+		"controllers_enabled": true
+	}
+}

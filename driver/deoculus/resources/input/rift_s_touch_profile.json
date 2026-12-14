@@ -1,0 +1,22 @@
+{
+	"json_version": 3,
+	"controller_type": "oculus_touch",
+	"device_class": "TrackedDeviceClass_Controller",
+	"resource_root": "deoculus",
+	"driver_name": "deoculus",
+	"input_bindingui_mode": "controller_handed",
+	"should_show_binding_errors": true,
+	"input_source": {
+		"/pose/raw": { "type": "pose", "binding_image_point": [ 0, 0 ] },
+		"/input/system": { "type": "button", "click": true, "order": 1 },
+		"/input/application_menu": { "type": "button", "click": true, "order": 2 },
+		"/input/a": { "type": "button", "click": true, "touch": true, "order": 3 },
+		"/input/b": { "type": "button", "click": true, "touch": true, "order": 4 },
+		"/input/x": { "type": "button", "click": true, "touch": true, "order": 5 },
+		"/input/y": { "type": "button", "click": true, "touch": true, "order": 6 },
+		"/input/trigger": { "type": "trigger", "click": true, "value": true, "touch": true, "order": 7 },
+		"/input/grip": { "type": "trigger", "click": true, "value": true, "order": 8 },
+		"/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 9 },
+		"/output/haptic": { "type": "vibration", "order": 10 }
+	}
+}

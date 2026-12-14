@@ -1,0 +1,24 @@
+# build output
+build/
+*/build/
+driver/deoculus/bin/
+slam-test-src/out/
+capture-tool/
+camera/
+measure/
+# per-headset / personal data - never commit
+driver/deoculus/lens_lut*.txt
+driver/deoculus/tuning.json
+driver/deoculus/controllers/
+driver/deoculus/slam/rifts_calib*.json
+driver/deoculus/slam/*.toml
+firmware/
+diagnostics/
+*.dime
+*.pcapng
+*.rdc
+# third-party trees fetched locally
+basalt/
+monado/
+ovr-sdk/
+*-log.txt

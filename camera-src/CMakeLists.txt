@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(rifts_camera CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_executable(rifts_camera main.cpp)
+target_link_libraries(rifts_camera PRIVATE mfplat mf mfreadwrite mfuuid ole32)
+target_compile_definitions(rifts_camera PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX UNICODE _UNICODE)
+set_target_properties(rifts_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../camera)

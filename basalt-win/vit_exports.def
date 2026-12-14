@@ -1,0 +1,24 @@
+; Exports the VIT tracker API from basalt.dll (Windows DLLs export nothing by default).
+LIBRARY basalt
+EXPORTS
+    vit_api_get_version
+    vit_pose_destroy
+    vit_pose_get_data
+    vit_pose_get_features
+    vit_pose_get_timing
+    vit_tracker_add_camera_calibration
+    vit_tracker_add_imu_calibration
+    vit_tracker_create
+    vit_tracker_destroy
+    vit_tracker_enable_extension
+    vit_tracker_get_enabled_extensions
+    vit_tracker_get_supported_extensions
+    vit_tracker_get_timing_titles
+    vit_tracker_has_image_format
+    vit_tracker_is_running
+    vit_tracker_pop_pose
+    vit_tracker_push_img_sample
+    vit_tracker_push_imu_sample
+    vit_tracker_reset
+    vit_tracker_start
+    vit_tracker_stop
