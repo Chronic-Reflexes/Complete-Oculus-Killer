@@ -22,3 +22,10 @@ basalt/
 monado/
 ovr-sdk/
 *-log.txt
+driver/deoculus/gyro_scale.txt
+driver/deoculus/frames/
+driver/deoculus/frames_motion/
+driver/deoculus/slam/*.csv
+driver/deoculus/slam/*.orig*
+driver/deoculus/dump_frames
+driver/deoculus/record_*

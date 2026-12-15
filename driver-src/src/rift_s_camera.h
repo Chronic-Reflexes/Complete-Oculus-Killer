@@ -36,6 +36,8 @@ public:
 	~RiftSCamera() { Stop(); }
 	bool Start();
 	void Stop();
+	// controller-exposure frames (frame_type 0x06): short exposure, LEDs visible. Set before Start().
+	void SetControllerFrameFn(FrameFn fn) { on_ctrl_frame_ = std::move(fn); }
 
 	// Where camera `cam_id` (firmware id 0..4) sits in the full frame for this exposure.
 	static int ViewX(int cam_id) { return cam_id * 640; }
@@ -45,13 +47,15 @@ public:
 		return y < 8 ? 8 : (y > 375 ? 375 : y);
 	}
 
-	std::atomic<uint64_t> frames{0}, slam_frames{0}, bad_frames{0};
+	bool Opened() const { return opened_; }
+	std::atomic<uint64_t> frames{0}, slam_frames{0}, ctrl_frames{0}, bad_frames{0};
 
 private:
 	void Run();
 	void Log(const char *fmt, ...);
 	LogFn log_;
 	FrameFn on_frame_;
+	FrameFn on_ctrl_frame_;
 	std::thread thread_;
 	std::atomic<bool> running_{false};
 	std::atomic<bool> opened_{false};

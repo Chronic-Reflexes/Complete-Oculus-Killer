@@ -174,10 +174,25 @@ void RiftSDevice::EnableHmd(bool on)
 	b[0] = 0x0A; b[1] = on ? 2 : 0; SetFeature(b, 2);       // controller radio
 	if (!on) { b[0] = 0x08; b[1] = 0; SetFeature(b, 2); }   // LCD off
 	b[0] = 0x02; b[1] = on ? 1 : 0; SetFeature(b, 2);       // prox sensor + IMU
+	SendCameraReport(on);
+}
+
+// Camera stream on/off + exposure/gain (report 0x05). Monado and Meta both re-send this
+// about once a second while running, so we do too (see Run()).
+void RiftSDevice::SendCameraReport(bool on)
+{
 	uint8_t cam[41] = {0x05, 0x00, 0x00, 0xb3, 0x36, 0xb3, 0x36, 0xb3, 0x36, 0xb3, 0x36, 0xb3, 0x36, 0xf0,
 	                   0xf0, 0xf0, 0xf0, 0xf0, 0x26, 0x00, 0x40, 0xbc, 0x04, 0x00, 0x00, 0xbc, 0x04, 0x00,
 	                   0x00, 0xbc, 0x04, 0x00, 0x00, 0xbc, 0x04, 0x00, 0x00, 0xbc, 0x04, 0x00, 0x00};
 	cam[1] = on ? 1 : 0;
+	// SLAM frame exposure (u16 at 3 + 2i) and gain (u8 at 13 + i) per camera, as in Monado's
+	// rift_s_camera_report
+	for (int i = 0; i < 5; i++) {
+		uint16_t e = slam_exp_[i].load();
+		cam[3 + 2 * i] = (uint8_t)(e & 0xff);
+		cam[4 + 2 * i] = (uint8_t)(e >> 8);
+		cam[13 + i] = slam_gain_[i].load();
+	}
 	SetFeature(cam, sizeof(cam));
 }
 
@@ -258,7 +273,29 @@ void RiftSDevice::Run()
 		if (now - last_ka >= std::chrono::seconds(1)) {
 			uint8_t ka[6] = {0x93, 0x01, 0xb8, 0x0b, 0x00, 0x00}; // 3000 ms timeout
 			SetFeature(ka, 6);
+			SendCameraReport(true);
 			last_ka = now;
+			last_cam_report_ = now;
+		}
+		// exposure changed: send it now (at most ~10 per second)
+		if (cam_report_dirty_ && now - last_cam_report_ >= std::chrono::milliseconds(100)) {
+			cam_report_dirty_ = false;
+			SendCameraReport(true);
+			last_cam_report_ = now;
+		}
+		// recovery requests from the driver's camera watchdog (handled here: this thread owns the HID handle)
+		int req = recover_req_.exchange(0);
+		if (req == 1) {
+			Log("camera watchdog: restarting the camera stream");
+			SendCameraReport(false);
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			SendCameraReport(true);
+		} else if (req == 2) {
+			Log("camera watchdog: re-initialising the headset");
+			EnableHmd(false);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+			EnableHmd(true);
+			if (!screen_follows_prox || prox_) SetScreen(true);
 		}
 		bool any = false;
 		int n;
@@ -365,10 +402,21 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 		double glen = Len(g);
 		bool accel_ok = std::fabs(alen - kGravity) < 1.0;
 		stat_alen_ += alen; stat_n_++; if (accel_ok) stat_ok_++;
+		{
+			// headset clock vs PC clock (does the IMU's timestamp run at real time?)
+			int64_t host = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			if (clk_host0_ == 0) { clk_host0_ = host; clk_dev0_ = last_dev_us_; clk_samples_ = 0; }
+			clk_samples_++;
+		}
 		if (stat_n_ >= 10 * imu_hz_) {
+			int64_t host = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			double hs = (host - clk_host0_) * 1e-6, ds = (last_dev_us_ - clk_dev0_) * 1e-6;
 			Log("IMU stats (10 s): mean |accel| %.2f m/s^2, gravity correction active %.0f%%, learned gyro bias %.4f %.4f %.4f, missing samples %llu",
 			    stat_alen_ / stat_n_, 100.0 * stat_ok_ / stat_n_, gyro_bias_.x, gyro_bias_.y, gyro_bias_.z,
 			    (unsigned long long)gap_samples_);
+			if (hs > 5)
+				Log("IMU clock check: %.1f s on the PC = %.3f s on the headset clock (ratio %.5f), %.1f samples per PC second",
+				    hs, ds, ds / hs, clk_samples_ / hs);
 			gap_samples_ = 0;
 			stat_alen_ = 0; stat_n_ = stat_ok_ = 0;
 		}
@@ -384,17 +432,41 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 			still_time_ = 0;
 		}
 
+		// gyro-only heading (raw scale, gyro_gain removed) for the camera scale check
+		{
+			const double gg = gyro_gain_.load();
+			Vec3 gw = Rotate(q_, {g.x / gg, g.y / gg, g.z / gg});
+			gyro_yaw_ += gw.y * dt;
+		}
+
 		// gravity correction (Mahony-style), stronger for the first 2 seconds
 		// While the head turns, the accelerometer also feels the turn itself (the IMU sits ~7 cm in
 		// front of the headset origin and further from the neck), which would tilt "down" slightly.
 		// So after start-up the correction is only applied while the head is fairly steady.
 		const bool settling = samples_ < 2 * imu_hz_;
-		const bool steady = std::fabs(alen - kGravity) < 0.3 && glen < 0.5;
+		// A lean that stops sharply is a sideways acceleration: it barely changes |a| (1 m/s^2
+		// sideways adds 0.05), so the |a| test alone lets it through and the correction tilts the
+		// view toward the false "down" (~1 deg), then back. So also: skip while the world-frame
+		// accelerometer reading is changing (head speeding up / slowing down), and give large
+		// apparent tilt errors little weight (real drift is small and slow).
+		Vec3 aw_now = Rotate(q_, a);
+		if (!aw_lp_ok_) { aw_lp_ = aw_now; aw_lp_ok_ = true; }
+		{
+			double k = dt / (0.3 + dt);
+			aw_lp_ = {aw_lp_.x + k * (aw_now.x - aw_lp_.x), aw_lp_.y + k * (aw_now.y - aw_lp_.y), aw_lp_.z + k * (aw_now.z - aw_lp_.z)};
+		}
+		Vec3 dev{aw_now.x - aw_lp_.x, aw_now.y - aw_lp_.y, aw_now.z - aw_lp_.z};
+		if (Len(dev) > 0.15) accel_quiet_t_ = 0; else accel_quiet_t_ += dt;
+		const bool steady = std::fabs(alen - kGravity) < 0.3 && glen < 0.5 && accel_quiet_t_ > 0.1;
 		if (accel_ok && (settling || steady)) {
 			Vec3 up_body = Rotate(Conj(q_), {0, 1, 0});
 			Vec3 an{a.x / alen, a.y / alen, a.z / alen};
 			Vec3 e = Cross(an, up_body);
-			double kp = settling ? 5.0 : 0.6 * gravity_gain_.load();
+			double kp = settling ? 5.0 : 0.3 * gravity_gain_.load();
+			if (!settling) {
+				double ea = Len(e); // ~ tilt error (rad)
+				kp /= 1 + (ea / 0.02) * (ea / 0.02);
+			}
 			g.x += kp * e.x; g.y += kp * e.y; g.z += kp * e.z;
 		}
 
@@ -434,6 +506,7 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 			h.t_us = first_us + i * tick_us;
 			h.q = q_;
 			h.acc_w = {aw.x, aw.y - kGravity, aw.z};
+			h.gyro_yaw = gyro_yaw_;
 			hist_n_++;
 		}
 		state_.orientation = q_;
@@ -472,6 +545,22 @@ bool RiftSDevice::OrientationAt(int64_t t_us, Quat *q)
 		if (h.t_us <= t_us) {
 			if (k == 0 && t_us - h.t_us > 5000) return false; // newer than our history
 			*q = h.q;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool RiftSDevice::GyroYawAt(int64_t t_us, double *yaw)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	if (hist_n_ == 0) return false;
+	size_t newest = hist_n_ - 1, count = hist_n_ < kHist ? hist_n_ : kHist;
+	for (size_t k = 0; k < count; k++) {
+		const Hist &h = hist_[(newest - k) % kHist];
+		if (h.t_us <= t_us) {
+			if (k == 0 && t_us - h.t_us > 5000) return false;
+			*yaw = h.gyro_yaw;
 			return true;
 		}
 	}

@@ -125,12 +125,27 @@ void RiftSControllers::Log(const char *fmt, ...)
 	if (log_) log_(std::string("[deoculus ctrl] ") + buf);
 }
 
+void RiftSControllers::SetRecording(const std::string &path)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	if (rec_) { std::fclose(rec_); rec_ = nullptr; }
+	if (path.empty()) return;
+	rec_ = std::fopen(path.c_str(), "w");
+	if (rec_) std::fprintf(rec_, "side,host_us,ax,ay,az,gx,gy,gz\n");
+}
+
 ControllerState RiftSControllers::Get(int side)
 {
 	std::lock_guard<std::mutex> l(mutex_);
 	ControllerState s = ctrl_[side].st;
 	s.online = s.last_report_us && NowUs() - s.last_report_us < 2000000;
 	return s;
+}
+
+std::string RiftSControllers::CalibrationJson(int side)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	return ctrl_[side].have_calib ? ctrl_[side].json : std::string();
 }
 
 void RiftSControllers::UpdateDeviceList(hid_device_ *hmd)
@@ -171,6 +186,20 @@ RiftSControllers::Ctrl *RiftSControllers::Find(uint64_t id)
 }
 
 void RiftSControllers::HandleReport(hid_device_ *hmd, const uint8_t *buf, int len)
+{
+	HandleReportInner(hmd, buf, len);
+	// hand the IMU samples to the callback *after* the lock is released: the callback (the
+	// controller filter) can take a few ms, and other threads (SteamVR's driver loop) need the lock
+	std::vector<PendingImu> todo;
+	{
+		std::lock_guard<std::mutex> l(mutex_);
+		todo.swap(pend_imu_);
+	}
+	if (imu_cb)
+		for (auto &pi : todo) imu_cb(pi.side, pi.t, pi.a, pi.g);
+}
+
+void RiftSControllers::HandleReportInner(hid_device_ *hmd, const uint8_t *buf, int len)
 {
 	if (len < 62 || buf[0] != 0x67) return;
 	uint64_t id;
@@ -273,6 +302,22 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 	Vec3 a{ra[0] * c.accel_scale * kG, ra[1] * c.accel_scale * kG, ra[2] * c.accel_scale * kG};
 	a = M3(c.acc_m, {a.x - c.acc_b.x, a.y - c.acc_b.y, a.z - c.acc_b.z});
 	g = M3(c.gyro_m, {g.x - c.gyro_b.x, g.y - c.gyro_b.y, g.z - c.gyro_b.z});
+	const Vec3 a_fact = a; // factory-calibrated, before our own correction
+	if (imu_cb) {
+		// factory-calibrated only; delivered after the lock is released (see HandleReport)
+		PendingImu pi;
+		pi.side = &c == &ctrl_[kLeft] ? 0 : 1;
+		pi.t = c.dev_us + (int64_t)(dt * 1e6) + c.host_off;
+		pi.a[0] = a_fact.x; pi.a[1] = a_fact.y; pi.a[2] = a_fact.z;
+		pi.g[0] = g.x; pi.g[1] = g.y; pi.g[2] = g.z;
+		pend_imu_.push_back(pi);
+	}
+	if (rec_)
+		std::fprintf(rec_, "%d,%lld,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f\n", &c == &ctrl_[kLeft] ? 0 : 1,
+		             (long long)(c.dev_us + (int64_t)(dt * 1e6) + c.host_off), a.x, a.y, a.z, g.x, g.y, g.z);
+	// our own accelerometer calibration (per-axis scale + offset from resting in several
+	// positions, see AccelCalStep), or until then just a learned offset
+	a = {(a.x - c.acc_bias.x) * c.acc_scale.x, (a.y - c.acc_bias.y) * c.acc_scale.y, (a.z - c.acc_bias.z) * c.acc_scale.z};
 	c.samples++;
 	c.st.imu_samples = c.samples;
 	double alen = Len(a);
@@ -283,12 +328,62 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 		}
 		return;
 	}
+	// leftover gyro offset, learned while resting (the factory offset isn't exact; a few
+	// hundredths of a rad/s is enough to break "at rest" detection and drift the heading)
+	g = {g.x - c.gyro_bias.x, g.y - c.gyro_bias.y, g.z - c.gyro_bias.z};
+	// "lying still" judged by the gyro (the accelerometer is what we're correcting here)
+	if (std::fabs(alen - kG) < 1.5 && Len(g) < 0.05) {
+		c.bias_t += dt;
+		if (c.bias_t > 1.0) {
+			// slow (time constant ~10 s) and only when truly resting: a faster one followed small
+			// hand movements and made the offset wander by +-0.005 rad/s between rests
+			if (Len(g) < 0.03 && c.st.still) {
+				const double k = 0.0002;
+				c.gyro_bias = {c.gyro_bias.x + k * g.x, c.gyro_bias.y + k * g.y, c.gyro_bias.z + k * g.z};
+			}
+			// lying still the accelerometer must read exactly gravity: what's left is its offset
+			// (the right controller's factory calibration leaves ~0.5 m/s^2)
+			Quat q = c.st.orientation;
+			Vec3 gb = QRot(Quat{q.w, -q.x, -q.y, -q.z}, {0, kG, 0}); // gravity in the controller frame
+			Vec3 r{a.x - gb.x, a.y - gb.y, a.z - gb.z};
+			// (only until the full calibration exists: an offset learned in one position is wrong
+			// in another when an axis' scale is off)
+			if (Len(r) < 2.0 && !c.acc_cal_ok) {
+				const double ka = 0.001;
+				c.acc_bias = {c.acc_bias.x + ka * r.x, c.acc_bias.y + ka * r.y, c.acc_bias.z + ka * r.z};
+			}
+
+		}
+	} else {
+		c.bias_t = 0;
+	}
+	// calibration capture: held still in some position (a steady hand is fine: its small tremor
+	// averages out over a couple of seconds), not necessarily resting on something
+	if (Len(g) < 0.2 && std::fabs(alen - kG) < 1.5) {
+		c.hold_t += dt;
+		if (c.hold_t > 0.5) { // skip the settling at the start of a hold
+			c.rest_sum = {c.rest_sum.x + a_fact.x, c.rest_sum.y + a_fact.y, c.rest_sum.z + a_fact.z};
+			c.rest_n++;
+			c.rest_dur += dt;
+		}
+	} else {
+		if (c.rest_dur > 1.5) AccelCalStep(c); // a hold just ended: keep its average reading
+		c.rest_n = 0;
+		c.rest_dur = 0;
+		c.rest_sum = {0, 0, 0};
+		c.hold_t = 0;
+	}
 	Vec3 w = g;
-	if (std::fabs(alen - kG) < 1.0) { // gravity correction
+	// gravity correction (tilt from the accelerometer). While the hand moves the accelerometer also
+	// feels the hand's own acceleration, which would push the tilt around ("rotation static"), so
+	// after start-up it only corrects while the controller is fairly steady (as the headset does).
+	const bool settling = c.samples < 1000;
+	const bool steady = std::fabs(alen - kG) < 0.3 && Len(g) < 0.5;
+	if (std::fabs(alen - kG) < 1.0 && (settling || steady)) {
 		Quat q = c.st.orientation;
 		Vec3 up = QRot(Quat{q.w, -q.x, -q.y, -q.z}, {0, 1, 0});
 		Vec3 e = Cross({a.x / alen, a.y / alen, a.z / alen}, up);
-		double kp = c.samples < 1000 ? 5.0 : 0.6;
+		double kp = settling ? 5.0 : 0.6;
 		w = {w.x + kp * e.x, w.y + kp * e.y, w.z + kp * e.z};
 	}
 	double ang = Len(w) * dt;
@@ -297,6 +392,181 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 		c.st.orientation = QNorm(QMul(c.st.orientation, Quat{std::cos(ang / 2), w.x * s2, w.y * s2, w.z * s2}));
 	}
 	c.st.angular_vel = g;
+
+	// linear acceleration in the controller world frame (gravity removed), integrated with a
+	// leak so the free-running velocity/position stay bounded
+	{
+		Vec3 aw = QRot(c.st.orientation, a);
+		Vec3 lin{aw.x, aw.y - kG, aw.z};
+		double leak = 1.0 - 1.5 * dt;
+		c.iv = {(c.iv.x + lin.x * dt) * leak, (c.iv.y + lin.y * dt) * leak, (c.iv.z + lin.z * dt) * leak};
+		// held still (no rotation, only gravity): velocity is zero, kill any accumulated drift
+		// (a hand moving at a steady speed also feels "only gravity" for a moment, so this needs
+		// a quarter second of it, with tight limits, before it counts as resting)
+		if (Len(lin) < 0.35 && Len(g) < 0.06) c.still_t += dt; else c.still_t = 0;
+		// rest diagnostics (logged every 10 s)
+		c.diag_n++; c.diag_lin += Len(lin); c.diag_g += Len(g); if (c.st.still) c.diag_still++;
+		if (c.diag_n >= 5000) {
+			Log("%s controller rest check: mean |gyro| %.3f rad/s, mean |accel - gravity| %.2f m/s^2, resting %.0f%% of the time, learned offsets gyro %.4f %.4f %.4f accel %.3f %.3f %.3f",
+			    &c == &ctrl_[kLeft] ? "left" : "right", c.diag_g / c.diag_n, c.diag_lin / c.diag_n,
+			    100.0 * c.diag_still / c.diag_n, c.gyro_bias.x, c.gyro_bias.y, c.gyro_bias.z, c.acc_bias.x,
+			    c.acc_bias.y, c.acc_bias.z);
+			// keep the learned offsets for next time (only once there was real rest to learn from)
+			if (c.diag_still > c.diag_n / 2) SaveOffsets(c);
+			c.diag_n = c.diag_still = 0; c.diag_lin = c.diag_g = 0;
+		}
+		c.st.still = c.still_t > 0.25;
+		if (c.st.still) c.iv = {c.iv.x * 0.9, c.iv.y * 0.9, c.iv.z * 0.9};
+		double vl = Len(c.iv);
+		if (vl > 6.0) c.iv = {c.iv.x * 6.0 / vl, c.iv.y * 6.0 / vl, c.iv.z * 6.0 / vl};
+		c.ip = {c.ip.x + c.iv.x * dt, c.ip.y + c.iv.y * dt, c.ip.z + c.iv.z * dt};
+		// keep the numbers small: shift everything (history too) when far from 0
+		if (Len(c.ip) > 100.0) {
+			Vec3 sh = c.ip;
+			c.ip = {0, 0, 0};
+			for (auto &e : c.hist) e.p = {e.p.x - sh.x, e.p.y - sh.y, e.p.z - sh.z};
+		}
+		// device clock -> host clock (lowest observed delay, creeping up slowly)
+		c.dev_us += (int64_t)(dt * 1e6);
+		int64_t off = NowUs() - c.dev_us;
+		if (!c.host_off_ok || off < c.host_off) { c.host_off = off; c.host_off_ok = true; }
+		else c.host_off += 1;
+		c.hist[c.hist_n++ % 1024] = {c.dev_us + c.host_off, c.ip, c.iv, c.st.orientation};
+	}
+}
+
+bool RiftSControllers::OrientationAt(int side, int64_t host_us, Quat *q)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	Ctrl &c = ctrl_[side];
+	if (c.hist_n < 2) return false;
+	uint32_t n = c.hist_n < 1024 ? c.hist_n : 1024;
+	for (uint32_t i = 0; i < n; i++) {
+		const Ctrl::Hist &e = c.hist[(c.hist_n - 1 - i) % 1024];
+		if (e.host_us <= host_us) { *q = e.q; return true; }
+	}
+	return false;
+}
+
+// Six-position accelerometer calibration: at rest the accelerometer must read exactly 1 g in any
+// orientation. Keep the average reading of each distinct resting position; with enough spread
+// solve per-axis scale + offset so that |scale * (reading - offset)| = g for all of them.
+void RiftSControllers::AccelCalStep(Ctrl &c)
+{
+	Vec3 m{c.rest_sum.x / c.rest_n, c.rest_sum.y / c.rest_n, c.rest_sum.z / c.rest_n};
+	double ml = Len(m);
+	if (ml < 7 || ml > 13) return;
+	// a new position? (more than 30 degrees from the ones we have)
+	for (auto &p : c.cal_pts) {
+		double cs = (p.x * m.x + p.y * m.y + p.z * m.z) / (Len(p) * ml);
+		if (cs > 0.866) { p = {(p.x + m.x) / 2, (p.y + m.y) / 2, (p.z + m.z) / 2}; return; }
+	}
+	if (c.cal_pts.size() >= 16) return;
+	c.cal_pts.push_back(m);
+	const char *nm = &c == &ctrl_[kLeft] ? "left" : "right";
+	// spread: how many of the 6 axis directions are covered (component beyond 0.5 g)
+	int cover = 0;
+	for (int ax = 0; ax < 3; ax++)
+		for (int sg = -1; sg <= 1; sg += 2) {
+			bool hit = false;
+			for (auto &p : c.cal_pts) {
+				double v = ax == 0 ? p.x : ax == 1 ? p.y : p.z;
+				if (sg * v > 0.5 * kG) hit = true;
+			}
+			cover += hit;
+		}
+	Log("%s controller accelerometer calibration: %zu resting positions, %d of 6 directions covered%s", nm,
+	    c.cal_pts.size(), cover, cover >= 5 && c.cal_pts.size() >= 8 ? "" : " (hold it still in more directions to finish: 8 needed)");
+	if (cover < 5 || c.cal_pts.size() < 8) return; // 6 unknowns: need clearly more positions than that
+	// Gauss-Newton on [sx sy sz bx by bz]
+	double x[6] = {1, 1, 1, 0, 0, 0};
+	for (int it = 0; it < 20; it++) {
+		double JtJ[36] = {0}, Jtr[6] = {0};
+		for (auto &p : c.cal_pts) {
+			double u[3] = {x[0] * (p.x - x[3]), x[1] * (p.y - x[4]), x[2] * (p.z - x[5])};
+			double n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+			double r = n - kG;
+			double raw[3] = {p.x - x[3], p.y - x[4], p.z - x[5]};
+			double J[6];
+			for (int k = 0; k < 3; k++) { J[k] = u[k] / n * raw[k]; J[3 + k] = -u[k] / n * x[k]; }
+			for (int i = 0; i < 6; i++) {
+				Jtr[i] += J[i] * r;
+				for (int j = 0; j < 6; j++) JtJ[i * 6 + j] += J[i] * J[j];
+			}
+		}
+		// gentle pull toward "no correction" (scale 1, offset 0) so a few noisy holds can't produce a
+		// wild fit; real errors of a few percent / tenths of m/s^2 still come through
+		{
+			const double ws = 20.0, wb = 0.5; // weights (scale residual in m/s^2 per unit, offset as is)
+			for (int k = 0; k < 3; k++) {
+				JtJ[k * 6 + k] += ws * ws;
+				Jtr[k] += ws * ws * (x[k] - 1);
+				JtJ[(3 + k) * 6 + 3 + k] += wb * wb;
+				Jtr[3 + k] += wb * wb * x[3 + k];
+			}
+		}
+		for (int i = 0; i < 6; i++) JtJ[i * 6 + i] += 1e-6;
+		// solve JtJ dx = -Jtr (Gaussian elimination)
+		double A[6][7];
+		for (int i = 0; i < 6; i++) { for (int j = 0; j < 6; j++) A[i][j] = JtJ[i * 6 + j]; A[i][6] = -Jtr[i]; }
+		for (int col = 0; col < 6; col++) {
+			int piv = col;
+			for (int r2 = col + 1; r2 < 6; r2++) if (std::fabs(A[r2][col]) > std::fabs(A[piv][col])) piv = r2;
+			for (int j = 0; j < 7; j++) std::swap(A[col][j], A[piv][j]);
+			if (std::fabs(A[col][col]) < 1e-12) return;
+			for (int r2 = 0; r2 < 6; r2++) {
+				if (r2 == col) continue;
+				double f = A[r2][col] / A[col][col];
+				for (int j = col; j < 7; j++) A[r2][j] -= f * A[col][j];
+			}
+		}
+		for (int i = 0; i < 6; i++) x[i] += A[i][6] / A[i][i];
+	}
+	double rms = 0;
+	for (auto &p : c.cal_pts) {
+		double n = std::sqrt(std::pow(x[0] * (p.x - x[3]), 2) + std::pow(x[1] * (p.y - x[4]), 2) + std::pow(x[2] * (p.z - x[5]), 2));
+		rms += (n - kG) * (n - kG);
+	}
+	rms = std::sqrt(rms / c.cal_pts.size());
+	bool sane = std::fabs(x[0] - 1) < 0.1 && std::fabs(x[1] - 1) < 0.1 && std::fabs(x[2] - 1) < 0.1 &&
+	            std::fabs(x[3]) < 1.5 && std::fabs(x[4]) < 1.5 && std::fabs(x[5]) < 1.5 && rms < 0.1 && rms > 0.001;
+	Log("%s controller accelerometer calibration %s: scale %.4f %.4f %.4f, offset %.3f %.3f %.3f m/s^2 (fit %.3f m/s^2)", nm,
+	    sane ? "done" : "rejected", x[0], x[1], x[2], x[3], x[4], x[5], rms);
+	if (!sane) return;
+	c.acc_scale = {x[0], x[1], x[2]};
+	c.acc_bias = {x[3], x[4], x[5]};
+	c.acc_cal_ok = true;
+	SaveOffsets(c);
+}
+
+void RiftSControllers::SaveOffsets(Ctrl &c)
+{
+	if (!c.st.device_id) return;
+	char fn[64];
+	std::snprintf(fn, sizeof(fn), "\\imu_offsets_%016llx.txt", (unsigned long long)c.st.device_id);
+	if (FILE *f = std::fopen((save_dir_ + fn).c_str(), "w")) {
+		std::fprintf(f, "%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %d\n", c.gyro_bias.x, c.gyro_bias.y, c.gyro_bias.z,
+		             c.acc_bias.x, c.acc_bias.y, c.acc_bias.z, c.acc_scale.x, c.acc_scale.y, c.acc_scale.z, c.acc_cal_ok ? 1 : 0);
+		std::fclose(f);
+	}
+}
+
+bool RiftSControllers::InertialAt(int side, int64_t host_us, Vec3 *p, Vec3 *v)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	Ctrl &c = ctrl_[side];
+	if (c.hist_n < 2) return false;
+	uint32_t n = c.hist_n < 1024 ? c.hist_n : 1024;
+	// newest first
+	for (uint32_t i = 0; i < n; i++) {
+		const Ctrl::Hist &e = c.hist[(c.hist_n - 1 - i) % 1024];
+		if (e.host_us <= host_us || i == n - 1) {
+			*p = e.p;
+			*v = e.v;
+			return true;
+		}
+	}
+	return false;
 }
 
 // ---------------- radio commands ----------------
@@ -371,6 +641,28 @@ void RiftSControllers::OnJsonReply(Ctrl &c, uint64_t id, bool ok, const uint8_t 
 			std::ofstream(save_dir_ + (left ? "\\controller_left_calibration.json" : "\\controller_right_calibration.json"))
 			    << c.json;
 			Log("%s controller calibration read (%zu bytes)", left ? "left" : "right", c.json.size());
+			// offsets this controller learned in an earlier session
+			char fn[64];
+			std::snprintf(fn, sizeof(fn), "\\imu_offsets_%016llx.txt", (unsigned long long)c.st.device_id);
+			if (FILE *f = std::fopen((save_dir_ + fn).c_str(), "r")) {
+				double v[9] = {0, 0, 0, 0, 0, 0, 1, 1, 1};
+				int calok = 0;
+				int nread = std::fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf %lf %d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &calok);
+				if (nread >= 6 && std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]) < 0.3 && std::fabs(v[3]) + std::fabs(v[4]) + std::fabs(v[5]) < 3.0) {
+					c.gyro_bias = {v[0], v[1], v[2]};
+					if (nread >= 10 && calok) {
+						// full calibration from an earlier session
+						c.acc_bias = {v[3], v[4], v[5]};
+						c.acc_scale = {v[6], v[7], v[8]};
+						c.acc_cal_ok = true;
+					}
+					// (an offset learned without the full calibration isn't reused: it depends on the
+					// position the controller rested in)
+					Log("%s controller: using its learned gyro offset%s", left ? "left" : "right",
+					    c.acc_cal_ok ? " and accelerometer calibration" : " (accelerometer calibration not done yet)");
+				}
+				std::fclose(f);
+			}
 		} else {
 			Log("could not parse controller calibration");
 		}

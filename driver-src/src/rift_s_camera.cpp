@@ -65,6 +65,8 @@ void RiftSCamera::Run()
 	IMFMediaSource *src = nullptr;
 	int lw = 0, H = 0;
 
+	std::vector<uint8_t> img;
+	while (running_) {
 	// The camera only appears a few seconds after the headset is enabled; keep looking.
 	for (int attempt = 0; running_ && !reader; attempt++) {
 		IMFActivate *rift = nullptr;
@@ -121,13 +123,13 @@ void RiftSCamera::Run()
 		if (rift) rift->Release();
 	}
 
-	std::vector<uint8_t> img;
+	opened_ = reader != nullptr;
 	while (running_ && reader) {
 		DWORD stream, flags;
 		LONGLONG ts;
 		IMFSample *s = nullptr;
 		if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &s))) {
-			Log("camera read failed, stopping capture");
+			Log("camera read failed - closing it and looking for it again");
 			break;
 		}
 		if (!s) continue;
@@ -144,13 +146,20 @@ void RiftSCamera::Run()
 		frames++;
 		RiftSFrameData meta;
 		if (!big_enough || !ParseFrameData(img.data(), lw, H, lw, meta)) { bad_frames++; continue; }
+		if (!(meta.frame_type & 0x80)) {
+			ctrl_frames++;
+			if (on_ctrl_frame_) on_ctrl_frame_(meta, img.data(), lw, H, lw);
+		}
 		if ((meta.frame_type & 0x80) && on_frame_) {
 			slam_frames++;
 			on_frame_(meta, img.data(), lw, H, lw);
 		}
 	}
-	if (reader) reader->Release();
-	if (src) { src->Shutdown(); src->Release(); }
+	opened_ = false;
+	if (reader) { reader->Release(); reader = nullptr; }
+	if (src) { src->Shutdown(); src->Release(); src = nullptr; }
+	if (running_) Sleep(500);
+	} // while (running_)
 	MFShutdown();
 	CoUninitialize();
 }

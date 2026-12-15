@@ -25,6 +25,7 @@ struct ControllerState {
 	float trigger = 0, grip = 0, stick_x = 0, stick_y = 0;
 	int64_t last_report_us = 0; // host steady_clock
 	uint64_t imu_samples = 0;
+	bool still = false;        // resting (no rotation, only gravity) for a few samples
 };
 
 class RiftSControllers {
@@ -43,6 +44,20 @@ public:
 	void Stop();
 
 	ControllerState Get(int side);
+	// Raw recording for offline filter work: every IMU sample (factory-calibrated accel m/s^2,
+	// gyro rad/s, host time) of both controllers into <path>; empty path stops.
+	void SetRecording(const std::string &path);
+	// every IMU sample (factory-calibrated accel m/s^2 and gyro rad/s, body frame), host time;
+	// set before Start. Called on the controller thread.
+	std::function<void(int side, int64_t host_us, const double a[3], const double g[3])> imu_cb;
+	// Inertial (accelerometer-integrated) position/velocity in the controller's own world frame
+	// (gravity aligned, arbitrary heading, free-running and leaky: only differences over short
+	// times are meaningful). host_us: steady_clock microseconds. Returns false if no history.
+	bool InertialAt(int side, int64_t host_us, Vec3 *p, Vec3 *v);
+	// controller orientation at a past host time (for matching camera frames)
+	bool OrientationAt(int side, int64_t host_us, Quat *q);
+	// the controller's calibration JSON (LED model etc.); empty until it has been read
+	std::string CalibrationJson(int side);
 
 private:
 	struct Cmd {
@@ -60,6 +75,25 @@ private:
 		bool ts_valid = false, have_initial = false;
 		uint32_t ts32 = 0;
 		uint64_t samples = 0;
+		// inertial integration (controller world frame) + history for InertialAt
+		int64_t dev_us = 0;          // accumulated device time
+		int64_t host_off = 0;        // host_us = dev_us + host_off
+		bool host_off_ok = false;
+		Vec3 ip, iv;
+		double still_t = 0;
+		Vec3 gyro_bias, acc_bias;
+		Vec3 acc_scale{1, 1, 1};
+		bool acc_cal_ok = false;
+		Vec3 rest_sum;
+		int rest_n = 0;
+		double hold_t = 0, rest_dur = 0;
+		std::vector<Vec3> cal_pts;
+		double bias_t = 0;
+		uint64_t diag_n = 0, diag_still = 0;
+		double diag_lin = 0, diag_g = 0;
+		struct Hist { int64_t host_us; Vec3 p, v; Quat q; };
+		Hist hist[1024];
+		uint32_t hist_n = 0;
 		// calibration JSON being read over the radio
 		std::string json;
 		uint32_t json_offset = 0;
@@ -68,6 +102,9 @@ private:
 
 	void Run();
 	void HandleReport(hid_device_ *hmd, const uint8_t *buf, int len);
+	void HandleReportInner(hid_device_ *hmd, const uint8_t *buf, int len);
+	struct PendingImu { int side; int64_t t; double a[3], g[3]; };
+	std::vector<PendingImu> pend_imu_;
 	void Poll(hid_device_ *hmd);
 	void Log(const char *fmt, ...);
 	hid_device_ *radio_ = nullptr, *reports_ = nullptr;
@@ -79,11 +116,14 @@ private:
 	void ReadJsonChunk(Ctrl &c, uint64_t device_id);
 	void OnJsonReply(Ctrl &c, uint64_t device_id, bool ok, const uint8_t *d, int len);
 	bool ParseCalibration(Ctrl &c);
+	void AccelCalStep(Ctrl &c);
+	void SaveOffsets(Ctrl &c);
 	void HandleImu(Ctrl &c, uint32_t ts, const int16_t a[3], const int16_t g[3]);
 
 	LogFn log_;
 	std::string save_dir_;
 	std::mutex mutex_;
+	FILE *rec_ = nullptr;
 	Ctrl ctrl_[2];
 	// device id -> type (from the radio's device list)
 	struct Known { uint64_t id; uint32_t type; };

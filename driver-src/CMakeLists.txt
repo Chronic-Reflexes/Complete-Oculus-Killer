@@ -11,7 +11,7 @@ FetchContent_Declare(hidapi
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(hidapi)
 
-add_library(driver_deoculus SHARED src/driver_main.cpp src/rift_s_device.cpp src/rift_s_camera.cpp src/slam_tracker.cpp src/rift_s_controllers.cpp)
+add_library(driver_deoculus SHARED src/driver_main.cpp src/rift_s_device.cpp src/rift_s_camera.cpp src/slam_tracker.cpp src/rift_s_controllers.cpp src/constellation.cpp)
 target_include_directories(driver_deoculus PRIVATE include src)
 target_link_libraries(driver_deoculus PRIVATE hidapi::hidapi mfplat mf mfreadwrite mfuuid ole32)
 target_compile_definitions(driver_deoculus PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

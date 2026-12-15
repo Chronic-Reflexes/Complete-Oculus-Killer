@@ -40,11 +40,16 @@ public:
 	HeadState GetState();
 	void Recenter();         // zero yaw at current heading
 	void SetScreen(bool on);
+	// camera recovery, done on the USB thread: 1 = restart the camera stream, 2 = re-initialise the headset
+	void RequestRecovery(int level) { recover_req_ = level; }
 	void SetRecording(bool on, const std::string &path); // raw IMU + fused pose CSV
 
 	// ---- camera tracking (SLAM) support; times are headset-clock microseconds ----
 	// Orientation of our fusion at time t (from a ~2 s history). false if t is outside it.
 	bool OrientationAt(int64_t t_us, Quat *q);
+	// Heading turned according to the gyro alone (no gravity/SLAM correction, no gyro_gain),
+	// accumulated since start (rad, unwrapped). For checking the gyro scale against the cameras.
+	bool GyroYawAt(int64_t t_us, double *yaw);
 	// Pull the fusion toward a SLAM orientation measured at time t (world from head):
 	// a fraction `gain` of the error is applied, and gyro bias is nudged by `bias_gain`.
 	void SlamCorrect(int64_t t_us, const Quat &target, double gain, double bias_gain);
@@ -56,6 +61,17 @@ public:
 	void SetGravityGain(double g) { gravity_gain_ = g; }
 	// Scale applied to every gyro reading (1 = factory calibration). Live-tunable.
 	void SetGyroGain(double g) { gyro_gain_ = g; }
+	// head-tracking (SLAM) frame exposure / gain per camera (firmware camera id 0..4); sent to the
+	// headset with the next camera report (at most ~10 per second)
+	void SetSlamExposure(int cam, uint16_t exposure, uint8_t gain)
+	{
+		if (cam < 0 || cam > 4) return;
+		slam_exp_[cam] = exposure;
+		slam_gain_[cam] = gain;
+		cam_report_dirty_ = true;
+	}
+	uint16_t SlamExposure(int cam) const { return slam_exp_[cam].load(); }
+	uint8_t SlamGain(int cam) const { return slam_gain_[cam].load(); }
 
 	int panel_w = 1440, panel_h = 2560;
 	// factory DeviceFromImu translation (m): where the IMU sits in the headset frame
@@ -70,6 +86,7 @@ private:
 	bool LoadCalibration();
 	int SetFeature(const uint8_t *data, size_t len);
 	void EnableHmd(bool on);
+	void SendCameraReport(bool on);
 	void Log(const char *fmt, ...);
 
 	LogFn log_;
@@ -98,6 +115,7 @@ private:
 	ImuFn imu_fn_;
 	std::atomic<double> gravity_gain_{1.0};
 	std::atomic<double> gyro_gain_{1.0};
+	std::atomic<int> recover_req_{0};
 	bool have_ts_ = false;
 	uint32_t last_ts32_ = 0;
 	int64_t dev_hi_ = 0;
@@ -108,15 +126,25 @@ private:
 	FILE *rec_ = nullptr;
 	uint64_t rec_lines_ = 0;
 	// history for SLAM: orientation + gravity-free world acceleration per sample
-	struct Hist { int64_t t_us; Quat q; Vec3 acc_w; };
+	struct Hist { int64_t t_us; Quat q; Vec3 acc_w; double gyro_yaw; };
 	static constexpr size_t kHist = 2048;
 	Hist hist_[kHist];
 	size_t hist_n_ = 0; // total written (index = n % kHist)
+	double gyro_yaw_ = 0;
+	std::atomic<uint16_t> slam_exp_[5] = {14003, 14003, 14003, 14003, 14003};
+	std::atomic<uint8_t> slam_gain_[5] = {240, 240, 240, 240, 240};
+	std::atomic<bool> cam_report_dirty_{false};
+	std::chrono::steady_clock::time_point last_cam_report_{};
+	Vec3 aw_lp_;
+	bool aw_lp_ok_ = false;
+	double accel_quiet_t_ = 0;
 	Vec3 pending_rot_;     // world-frame rotation vector to apply to q_ (from SlamCorrect)
 	Vec3 pending_bias_;    // head-frame gyro bias change
 	bool pending_ = false;
 	int64_t last_fused_us_ = 0;
 	uint64_t gap_samples_ = 0;
 	double stat_alen_ = 0;
+	int64_t clk_host0_ = 0, clk_dev0_ = 0;
+	uint64_t clk_samples_ = 0;
 	uint64_t stat_n_ = 0, stat_ok_ = 0;
 };

@@ -1,0 +1,448 @@
+// Error-state Kalman filter for one Touch controller.
+//
+// The controller's IMU (500 Hz) drives it; each camera (LED) fix is a measurement of the
+// LED-model origin's position and orientation. Besides position, velocity and orientation it
+// estimates the gyro and accelerometer offsets continuously (also while moving), and it keeps
+// track of how sure it is of everything, which sets how much each camera fix counts.
+//
+// Camera fixes arrive late (the frame was exposed tens of ms earlier): the filter keeps a short
+// history of IMU samples and filter states, applies the fix at its exposure time and replays
+// the IMU samples since then.
+//
+// Frames: world = SteamVR's tracking world (y up, gravity -y). Body = controller IMU frame, which
+// is (to within a degree) the LED-model frame. imu_pos = IMU position in the LED-model frame.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+
+namespace ekf {
+
+struct V3 { double x = 0, y = 0, z = 0; };
+struct M3 { double m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; };
+
+inline V3 add(const V3 &a, const V3 &b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline V3 sub(const V3 &a, const V3 &b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline V3 scl(const V3 &a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+inline double nrm(const V3 &a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+inline V3 mv(const M3 &A, const V3 &v)
+{
+	return {A.m[0] * v.x + A.m[1] * v.y + A.m[2] * v.z, A.m[3] * v.x + A.m[4] * v.y + A.m[5] * v.z,
+	        A.m[6] * v.x + A.m[7] * v.y + A.m[8] * v.z};
+}
+inline M3 mm(const M3 &A, const M3 &B)
+{
+	M3 r;
+	for (int i = 0; i < 3; i++)
+		for (int j = 0; j < 3; j++)
+			r.m[i * 3 + j] = A.m[i * 3] * B.m[j] + A.m[i * 3 + 1] * B.m[3 + j] + A.m[i * 3 + 2] * B.m[6 + j];
+	return r;
+}
+inline M3 tr(const M3 &A)
+{
+	M3 r;
+	for (int i = 0; i < 3; i++)
+		for (int j = 0; j < 3; j++) r.m[i * 3 + j] = A.m[j * 3 + i];
+	return r;
+}
+inline M3 skew(const V3 &v)
+{
+	M3 r;
+	r.m[0] = 0; r.m[1] = -v.z; r.m[2] = v.y;
+	r.m[3] = v.z; r.m[4] = 0; r.m[5] = -v.x;
+	r.m[6] = -v.y; r.m[7] = v.x; r.m[8] = 0;
+	return r;
+}
+inline M3 expso3(const V3 &w)
+{
+	double a = nrm(w);
+	M3 K = skew(w), R;
+	if (a < 1e-12) {
+		for (int i = 0; i < 9; i++) R.m[i] += K.m[i];
+		return R;
+	}
+	M3 K2 = mm(K, K);
+	double s = std::sin(a) / a, c = (1 - std::cos(a)) / (a * a);
+	for (int i = 0; i < 9; i++) R.m[i] += s * K.m[i] + c * K2.m[i];
+	return R;
+}
+inline V3 logso3(const M3 &R)
+{
+	double c = (R.m[0] + R.m[4] + R.m[8] - 1) * 0.5;
+	c = c > 1 ? 1 : c < -1 ? -1 : c;
+	double a = std::acos(c);
+	if (a < 1e-9) return {0.5 * (R.m[7] - R.m[5]), 0.5 * (R.m[2] - R.m[6]), 0.5 * (R.m[3] - R.m[1])};
+	double k = a / (2 * std::sin(a));
+	return {k * (R.m[7] - R.m[5]), k * (R.m[2] - R.m[6]), k * (R.m[3] - R.m[1])};
+}
+inline void orthonormalize(M3 &R)
+{
+	// Gram-Schmidt on the columns
+	V3 c0{R.m[0], R.m[3], R.m[6]}, c1{R.m[1], R.m[4], R.m[7]};
+	c0 = scl(c0, 1 / nrm(c0));
+	double d = c0.x * c1.x + c0.y * c1.y + c0.z * c1.z;
+	c1 = sub(c1, scl(c0, d));
+	c1 = scl(c1, 1 / nrm(c1));
+	V3 c2{c0.y * c1.z - c0.z * c1.y, c0.z * c1.x - c0.x * c1.z, c0.x * c1.y - c0.y * c1.x};
+	R.m[0] = c0.x; R.m[3] = c0.y; R.m[6] = c0.z;
+	R.m[1] = c1.x; R.m[4] = c1.y; R.m[7] = c1.z;
+	R.m[2] = c2.x; R.m[5] = c2.y; R.m[8] = c2.z;
+}
+
+struct Params {
+	double acc_noise = 0.15;     // accelerometer white noise (m/s^2/sqrt(Hz)), includes hand vibration
+	double gyr_noise = 0.003;    // gyro white noise (rad/s/sqrt(Hz))
+	double bg_walk = 0.0005;     // gyro offset random walk
+	double ba_walk = 0.01;       // accelerometer offset random walk
+	double pos_sigma = 0.004;    // camera position noise for a good fit (m), scaled up for weak fits
+	double rot_sigma = 0.06;     // camera orientation noise (rad)
+	double gate = 60.0;          // reject fixes whose Mahalanobis distance exceeds this
+	double relock_m = 0.25;      // a fix further than this from the estimate restarts the filter (if repeated)
+};
+
+struct State {
+	int64_t t = 0; // host us
+	V3 p, v;       // IMU point, world
+	M3 R;          // world <- body
+	V3 bg, ba;
+	double P[15 * 15];
+};
+
+class Filter {
+public:
+	Params prm;
+	V3 imu_pos; // IMU position in the LED-model frame
+
+	bool Ok() const { return ok_; }
+	const State &Cur() const { return s_; }
+
+	// IMU sample (factory-calibrated: accel m/s^2, gyro rad/s, body frame), host time in us.
+	void Imu(int64_t t, const V3 &a, const V3 &w)
+	{
+		hist_.push_back({t, a, w});
+		while (hist_.size() > 400) hist_.pop_front(); // ~0.8 s at 500 Hz
+		if (!ok_) return;
+		Propagate(s_, t, a, w);
+		if (t - last_fix_t_prev_ > 300000) {
+			// no camera fixes: orientation stays good (gyro), but position/velocity from the
+			// accelerometer alone drift quadratically; bleed the velocity off
+			s_.v = scl(s_.v, 0.98);
+		}
+		snaps_.push_back(s_);
+		while (snaps_.size() > 400) snaps_.pop_front();
+	}
+
+	// Camera fix of the LED-model origin (world position + orientation) exposed at host time t.
+	// leds/cams describe the fit. Returns the position mismatch before the update (m), or -1.
+	double Fix(int64_t t, const V3 &p_origin, const M3 &R_meas, int leds, int cams)
+	{
+		if (!ok_) { Init(t, p_origin, R_meas); return -1; }
+		// rewind to the last state at or before t
+		size_t k = snaps_.size();
+		while (k > 0 && snaps_[k - 1].t > t) k--;
+		if (k == 0) { // older than our history: just apply it to the current state
+			double e = ApplyFix(s_, p_origin, R_meas, leds, cams);
+			relocked_ = false;
+			return e;
+		}
+		State st = snaps_[k - 1];
+		// propagate up to exactly t with the next sample's readings
+		const Sample *nx = NextSample(st.t);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w);
+		double e = ApplyFix(st, p_origin, R_meas, leds, cams);
+		if (relocked_) {
+			// restarted from this fix (Init reset s_ and the history): replay the newer samples
+			relocked_ = false;
+			for (const Sample &smp : hist_)
+				if (smp.t > s_.t) {
+					Propagate(s_, smp.t, smp.a, smp.w);
+					snaps_.push_back(s_);
+				}
+			return e;
+		}
+		// replay IMU samples after t
+		snaps_.resize(k - 1);
+		snaps_.push_back(st);
+		for (const Sample &smp : hist_)
+			if (smp.t > t) {
+				Propagate(st, smp.t, smp.a, smp.w);
+				snaps_.push_back(st);
+			}
+		s_ = st;
+		return e;
+	}
+
+	// Small copy of what's needed to output a pose; cheap to copy, so readers on other threads
+	// never have to wait for a fix's replay.
+	struct Snap {
+		bool ok = false;
+		int64_t last_fix = 0;
+		State s; // (P unused)
+		V3 w;    // latest bias-corrected turn rate (body)
+		V3 imu_pos;
+	};
+	Snap MakeSnap() const
+	{
+		Snap n;
+		n.ok = ok_;
+		n.last_fix = last_fix_t_;
+		n.s.t = s_.t; n.s.p = s_.p; n.s.v = s_.v; n.s.R = s_.R; n.s.bg = s_.bg; n.s.ba = s_.ba;
+		n.w = last_w_valid_ ? sub(last_w_, s_.bg) : V3{};
+		n.imu_pos = imu_pos;
+		return n;
+	}
+	// LED-model origin and orientation at the snapshot's IMU time, extrapolated to host time t.
+	static void PoseFrom(const Snap &n, int64_t t, V3 *origin, M3 *R, V3 *vel, V3 *angvel_body)
+	{
+		double dt = (t - n.s.t) * 1e-6;
+		if (dt < 0) dt = 0;
+		if (dt > 0.05) dt = 0.05;
+		const V3 &w = n.w, &ip = n.imu_pos;
+		M3 Rt = mm(n.s.R, expso3(scl(w, dt)));
+		V3 p = add(n.s.p, scl(n.s.v, dt));
+		*origin = sub(p, mv(Rt, ip));
+		*R = Rt;
+		if (vel) {
+			// origin velocity = v - R (w x ip)
+			V3 wxp{w.y * ip.z - w.z * ip.y, w.z * ip.x - w.x * ip.z, w.x * ip.y - w.y * ip.x};
+			*vel = sub(n.s.v, mv(Rt, wxp));
+		}
+		if (angvel_body) *angvel_body = w;
+	}
+	void PoseAt(int64_t t, V3 *origin, M3 *R, V3 *vel, V3 *angvel_body) const { PoseFrom(MakeSnap(), t, origin, R, vel, angvel_body); }
+
+	int64_t LastFixTime() const { return last_fix_t_; }
+	int rejected = 0, relocks = 0;
+
+private:
+	struct Sample { int64_t t; V3 a, w; };
+	bool ok_ = false;
+	State s_;
+	std::deque<Sample> hist_;
+	std::deque<State> snaps_;
+	V3 last_w_;
+	bool last_w_valid_ = false;
+	int64_t last_fix_t_ = 0;
+	int far_count_ = 0;
+	bool relocked_ = false;
+	int64_t last_fix_t_prev_ = 0; // last accepted fix (state time)
+
+	const Sample *NextSample(int64_t t) const
+	{
+		for (const Sample &s : hist_)
+			if (s.t > t) return &s;
+		return nullptr;
+	}
+
+	void Init(int64_t t, const V3 &p_origin, const M3 &R)
+	{
+		s_ = State();
+		s_.t = t;
+		s_.R = R;
+		s_.p = add(p_origin, mv(R, imu_pos));
+		std::memset(s_.P, 0, sizeof(s_.P));
+		const double sd[15] = {0.01, 0.01, 0.01, 0.5, 0.5, 0.5, 0.05, 0.05, 0.05, 0.01, 0.01, 0.01, 0.3, 0.3, 0.3};
+		for (int i = 0; i < 15; i++) s_.P[i * 15 + i] = sd[i] * sd[i];
+		// keep learned offsets across a re-lock
+		s_.bg = keep_bg_;
+		s_.ba = keep_ba_;
+		snaps_.clear();
+		snaps_.push_back(s_);
+		ok_ = true;
+		last_fix_t_ = t;
+		last_fix_t_prev_ = t;
+	}
+	V3 keep_bg_, keep_ba_;
+
+	void Propagate(State &s, int64_t t, const V3 &a_m, const V3 &w_m)
+	{
+		double dt = (t - s.t) * 1e-6;
+		if (dt <= 0) return;
+		if (dt > 0.05) dt = 0.05;
+		V3 w = sub(w_m, s.bg), a = sub(a_m, s.ba);
+		last_w_ = w_m;
+		last_w_valid_ = true;
+		V3 aw = mv(s.R, a);
+		aw.y -= 9.80665;
+		s.p = add(s.p, add(scl(s.v, dt), scl(aw, 0.5 * dt * dt)));
+		s.v = add(s.v, scl(aw, dt));
+		M3 Rold = s.R;
+		M3 dR = expso3(scl(w, dt));
+		s.R = mm(s.R, dR);
+		orthonormalize(s.R);
+		// covariance: P = F P F^T + Q, F sparse
+		static thread_local double F[15 * 15], T1[15 * 15];
+		std::memset(F, 0, sizeof(F));
+		for (int i = 0; i < 15; i++) F[i * 15 + i] = 1;
+		for (int i = 0; i < 3; i++) F[i * 15 + 3 + i] = dt; // dp/dv
+		M3 Ra = mm(Rold, skew(a)), dRt = tr(dR);
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++) {
+				F[(3 + i) * 15 + 6 + j] = -Ra.m[i * 3 + j] * dt;   // dv/dtheta
+				F[(3 + i) * 15 + 12 + j] = -Rold.m[i * 3 + j] * dt; // dv/dba
+				F[(6 + i) * 15 + 6 + j] = dRt.m[i * 3 + j];         // dtheta/dtheta
+			}
+		for (int i = 0; i < 3; i++) F[(6 + i) * 15 + 9 + i] = -dt; // dtheta/dbg
+		Mul15(F, s.P, T1);
+		MulT15(T1, F, s.P);
+		const double qa = prm.acc_noise * prm.acc_noise * dt, qg = prm.gyr_noise * prm.gyr_noise * dt;
+		const double qbg = prm.bg_walk * prm.bg_walk * dt, qba = prm.ba_walk * prm.ba_walk * dt;
+		for (int i = 0; i < 3; i++) {
+			s.P[(3 + i) * 16] += qa;
+			s.P[(6 + i) * 16] += qg;
+			s.P[(9 + i) * 16] += qbg;
+			s.P[(12 + i) * 16] += qba;
+		}
+		s.t = t;
+	}
+
+	double ApplyFix(State &s, const V3 &pm, const M3 &Rm, int leds, int cams)
+	{
+		V3 origin = sub(s.p, mv(s.R, imu_pos));
+		V3 dpos = sub(pm, origin);
+		double e = nrm(dpos);
+		// no camera fix for a while (controller was out of view): the estimate has drifted, so a
+		// far-off fix restarts the filter at once instead of being treated as a bad fix
+		const bool stale = s.t - last_fix_t_prev_ > 300000;
+		if (e > prm.relock_m) {
+			// far off: a bad fix, or the filter has lost the controller; restart only if repeated
+			if (stale || ++far_count_ >= 3) {
+				keep_bg_ = s.bg; keep_ba_ = s.ba;
+				relocks++;
+				int64_t t = s.t;
+				Init(t, pm, Rm);
+				s = s_;
+				far_count_ = 0;
+				relocked_ = true;
+				last_fix_t_prev_ = t;
+			} else {
+				rejected++;
+			}
+			return e;
+		}
+		far_count_ = 0;
+		last_fix_t_prev_ = s.t;
+		// measurement: z = [origin position; orientation error (body frame)]
+		double r[6];
+		r[0] = dpos.x; r[1] = dpos.y; r[2] = dpos.z;
+		V3 dth = logso3(mm(tr(s.R), Rm));
+		r[3] = dth.x; r[4] = dth.y; r[5] = dth.z;
+		// H (6x15): position rows: I on p, R[ip]x on theta ; rotation rows: I on theta
+		static thread_local double H[6 * 15];
+		std::memset(H, 0, sizeof(H));
+		M3 Rs = mm(s.R, skew(imu_pos));
+		for (int i = 0; i < 3; i++) {
+			H[i * 15 + i] = 1;
+			for (int j = 0; j < 3; j++) H[i * 15 + 6 + j] = Rs.m[i * 3 + j];
+			H[(3 + i) * 15 + 6 + i] = 1;
+		}
+		// noise: weaker fits count less
+		double sp = prm.pos_sigma * (1 + 0.4 * (8 - (leds < 8 ? leds : 8))) * (cams == 1 ? 1.5 : 1.0);
+		double sr = prm.rot_sigma * (leds < 6 ? 1.5 : 1.0);
+		// S = H P H^T + Rn (6x6)
+		static thread_local double PHt[15 * 6];
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 6; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += s.P[i * 15 + k] * H[j * 15 + k];
+				PHt[i * 6 + j] = sum;
+			}
+		double S[36];
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 6; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += H[i * 15 + k] * PHt[k * 6 + j];
+				S[i * 6 + j] = sum + (i == j ? (i < 3 ? sp * sp : sr * sr) : 0);
+			}
+		double Si[36];
+		if (!Inv6(S, Si)) return e;
+		double maha = 0;
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 6; j++) maha += r[i] * Si[i * 6 + j] * r[j];
+		if (maha > prm.gate) { rejected++; return e; }
+		// K = P H^T S^-1 (15x6); dx = K r ; P = (I - K H) P
+		static thread_local double K[15 * 6];
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 6; j++) {
+				double sum = 0;
+				for (int k = 0; k < 6; k++) sum += PHt[i * 6 + k] * Si[k * 6 + j];
+				K[i * 6 + j] = sum;
+			}
+		double dx[15];
+		for (int i = 0; i < 15; i++) {
+			double sum = 0;
+			for (int k = 0; k < 6; k++) sum += K[i * 6 + k] * r[k];
+			dx[i] = sum;
+		}
+		s.p = add(s.p, {dx[0], dx[1], dx[2]});
+		s.v = add(s.v, {dx[3], dx[4], dx[5]});
+		s.R = mm(s.R, expso3({dx[6], dx[7], dx[8]}));
+		orthonormalize(s.R);
+		s.bg = add(s.bg, {dx[9], dx[10], dx[11]});
+		s.ba = add(s.ba, {dx[12], dx[13], dx[14]});
+		// P = P - K (H P) ; H P = PHt^T
+		static thread_local double Pn[15 * 15];
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 15; j++) {
+				double sum = 0;
+				for (int k = 0; k < 6; k++) sum += K[i * 6 + k] * PHt[j * 6 + k];
+				Pn[i * 15 + j] = s.P[i * 15 + j] - sum;
+			}
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 15; j++) s.P[i * 15 + j] = 0.5 * (Pn[i * 15 + j] + Pn[j * 15 + i]);
+		// keep the offsets sane
+		auto clamp3 = [](V3 &v, double lim) {
+			double n = nrm(v);
+			if (n > lim) v = scl(v, lim / n);
+		};
+		clamp3(s.bg, 0.1);
+		clamp3(s.ba, 2.0);
+		last_fix_t_ = s.t;
+		return e;
+	}
+
+	static void Mul15(const double *A, const double *B, double *C)
+	{
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 15; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += A[i * 15 + k] * B[k * 15 + j];
+				C[i * 15 + j] = sum;
+			}
+	}
+	static void MulT15(const double *A, const double *B, double *C) // C = A B^T
+	{
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 15; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += A[i * 15 + k] * B[j * 15 + k];
+				C[i * 15 + j] = sum;
+			}
+	}
+	static bool Inv6(const double *S, double *Si)
+	{
+		double A[6][12];
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 12; j++) A[i][j] = j < 6 ? S[i * 6 + j] : (j - 6 == i ? 1 : 0);
+		for (int c = 0; c < 6; c++) {
+			int p = c;
+			for (int r = c + 1; r < 6; r++)
+				if (std::fabs(A[r][c]) > std::fabs(A[p][c])) p = r;
+			if (std::fabs(A[p][c]) < 1e-18) return false;
+			for (int j = 0; j < 12; j++) std::swap(A[c][j], A[p][j]);
+			double d = A[c][c];
+			for (int j = 0; j < 12; j++) A[c][j] /= d;
+			for (int r = 0; r < 6; r++) {
+				if (r == c) continue;
+				double f = A[r][c];
+				for (int j = 0; j < 12; j++) A[r][j] -= f * A[c][j];
+			}
+		}
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 6; j++) Si[i * 6 + j] = A[i][6 + j];
+		return true;
+	}
+};
+
+} // namespace ekf
