@@ -184,6 +184,7 @@ ConstellationPose ConstellationTracker::Get(int side)
 void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5])
 {
 	blobs_.clear();
+	big_.clear();
 	std::vector<uint8_t> seen(640 * 480);
 	std::vector<int> stack;
 	for (size_t ci = 0; ci < cams_.size(); ci++) {
@@ -221,7 +222,7 @@ void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, 
 						stack.push_back(id2);
 					}
 				}
-				if (n < 3 || n > 150 || sw <= 0) continue; // noise / lamps and windows
+				if (n < 3 || n > 3000 || sw <= 0) continue; // noise / whole windows
 				Blob b;
 				b.u = sx / sw;
 				b.v = sy / sw;
@@ -239,7 +240,8 @@ void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, 
 				double s = rd > 1e-9 ? std::sin(th) / rd : 1.0;
 				b.ray = {mx * s, my * s, std::cos(th)};
 				b.ray = Mv(Exp({-cam_corr_[ci][1], cam_corr_[ci][0], 0}), b.ray); // learned pointing correction
-				blobs_.push_back(b);
+				if (n > 150) big_.push_back(b); // a lamp, not an LED: kept only for the light map
+				else blobs_.push_back(b);
 			}
 		}
 	}
@@ -520,7 +522,8 @@ bool ConstellationTracker::Acquire(int side, const std::vector<int> &cl, const M
 
 void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int height, int stride,
                                         const uint16_t exposure[5], int64_t frame_us,
-                                        const Mat3d &imu_from_world, const Mat3d *ctrl_world[2], const Vec3 *hint[2])
+                                        const Mat3d &imu_from_world, const Mat3d *ctrl_world[2], const Vec3 *hint[2],
+                                        const Mat3d *hint_R[2])
 {
 	if (cams_.size() != 5) return;
 	frames++;
@@ -570,29 +573,47 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 		if (!ctrl_world[s]) return true;
 		if (tilt_err(s, p.R_head) > 0.26) return false;                       // 15 deg
 		if (have_pred_R[s] && !strong(p) && angle(p.R_head, pred_R[s]) > 0.35) return false; // 20 deg
+		// the filter's rotation (gyro-driven, continuous): a fit far from it is a mirror-image solution
+		// of a few LEDs (160-degree flips overhead), unless it is a strong fit
+		if (hint_R && hint_R[s] && !strong(p) && angle(p.R_head, *hint_R[s]) > 0.5) return false; // 30 deg
 		return true;
 	};
 	// 1) keep tracking controllers we already have: rotation from the controller IMU,
 	//    position from the last position + velocity, both moved into the current head frame
 	for (int s = 0; s < 2; s++) {
 		if (!models_[s].n || !prev[s].valid || frame_us - last_ok_us_[s] > 300000) continue;
-		ConstellationPose g = prev[s];
 		double dt = (frame_us - last_ok_us_[s]) * 1e-6;
 		Mat3d d = Mul(imu_from_world, world_from_imu_prev_[s]); // previous head frame -> current head frame
-		g.R_head = have_pred_R[s] ? pred_R[s] : Mul(d, g.R_head);
-		g.t_head = (hint && hint[s]) ? *hint[s] : Mv(imu_from_world, Add(tw_prev_[s], Scale(vw_[s], dt)));
+		// Starting guesses, best first. Position: the filter's prediction, then our own last fix +
+		// velocity (in fast motion - circles overhead - one is sometimes off by centimetres when the
+		// other is right). Rotation: the filter's, the controller IMU + learned heading, or the last
+		// LED rotation carried along.
+		Vec3 pos_seed[2];
+		int np = 0;
+		if (hint && hint[s]) pos_seed[np++] = *hint[s];
+		pos_seed[np++] = Mv(imu_from_world, Add(tw_prev_[s], Scale(vw_[s], dt)));
+		Mat3d rot_seed[3];
+		int nr = 0;
+		if (hint_R && hint_R[s]) rot_seed[nr++] = *hint_R[s];
+		if (have_pred_R[s]) rot_seed[nr++] = pred_R[s];
+		if (!(hint_R && hint_R[s])) rot_seed[nr++] = Mul(d, prev[s].R_head); // (could carry a flip along)
 		ConstellationPose r;
-		bool ok = Refine(s, g, r, used, 10.0);
-		if (!ok) {
-			// fast motion: try again with a wider search window
-			std::vector<char> trial = used;
-			if (Refine(s, g, r, trial, 25.0) && r.leds >= 5) { used = trial; ok = true; }
-		}
-		if (verbose) Log("  trk s%d ok%d leds %d rms %.2f ang %.1f dt %.0fms pred t %.3f %.3f %.3f -> %.3f %.3f %.3f", s, ok, r.leds, r.rms_px,
-		                 have_pred_R[s] && ok ? angle(r.R_head, pred_R[s]) * 57.3 : -1.0, dt * 1e3, g.t_head.x, g.t_head.y, g.t_head.z,
-		                 r.t_head.x, r.t_head.y, r.t_head.z);
-		if (ok && !imu_ok(s, r)) { rejected_tilt++; ok = false; }
-		if (ok && r.leds < 5 && r.rms_px > 1.5) ok = false; // 4 loose LEDs: not trustworthy
+		bool ok = false;
+		for (int pi = 0; pi < np && !ok; pi++)
+			for (int ri = 0; ri < nr && !ok; ri++) {
+				ConstellationPose g = prev[s];
+				g.t_head = pos_seed[pi];
+				g.R_head = rot_seed[ri];
+				std::vector<char> trial = used;
+				bool k = Refine(s, g, r, trial, 10.0);
+				// fast motion: a wider search window, if it then finds plenty of LEDs
+				if (!k) { trial = used; k = Refine(s, g, r, trial, 25.0) && r.leds >= 5; }
+				if (k && !imu_ok(s, r)) { rejected_tilt++; k = false; }
+				if (k && r.leds < 5 && r.rms_px > 1.5) k = false; // 4 loose LEDs: not trustworthy
+				if (k) { used = trial; ok = true; }
+			}
+		if (verbose) Log("  trk s%d ok%d leds %d rms %.2f ang %.1f dt %.0fms -> %.3f %.3f %.3f", s, ok, r.leds, r.rms_px,
+		                 have_pred_R[s] && ok ? angle(r.R_head, pred_R[s]) * 57.3 : -1.0, dt * 1e3, r.t_head.x, r.t_head.y, r.t_head.z);
 		if (ok) { result[s] = r; tracked++; }
 	}
 	// 2) find lost controllers: try each group of dots against each missing controller
@@ -612,7 +633,9 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 			std::function<int(int)> find = [&](int i) { return lab[i] == i ? i : (lab[i] = find(lab[i])); };
 			for (size_t i = 0; i < idx.size(); i++)
 				for (size_t j = i + 1; j < idx.size(); j++)
-					if (std::hypot(blobs_[idx[i]].u - blobs_[idx[j]].u, blobs_[idx[i]].v - blobs_[idx[j]].v) < 30)
+					// 45 px: a controller close to a camera (overhead, in the top camera) spreads its LEDs out;
+					// at 30 px its ring split into fragments too small to recognize
+					if (std::hypot(blobs_[idx[i]].u - blobs_[idx[j]].u, blobs_[idx[i]].v - blobs_[idx[j]].v) < 45)
 						lab[find((int)i)] = find((int)j);
 			for (size_t i = 0; i < idx.size(); i++) {
 				if (find((int)i) != (int)i) continue;
@@ -649,8 +672,15 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 				// lost only briefly: must be near where it was heading, unless the fit is very strong
 				if (last_ok_us_[s] && frame_us - last_ok_us_[s] < 500000 && found.leds < 9) {
 					double dtl = (frame_us - last_ok_us_[s]) * 1e-6;
+					// Near either the filter's prediction (it follows the accelerometer, so it handles a
+					// waving hand reversing) or our own last position + velocity (fine for steady
+					// motion); the allowance grows with the time lost. Last-velocity alone threw away
+					// most re-found fixes while waving fast.
+					const double tol = 0.25 + 1.5 * dtl;
 					Vec3 exp = Add(tw_prev_[s], Scale(vw_[s], dtl));
-					if (Norm(Sub(Mv(world_from_imu, found.t_head), exp)) > 0.25) { rejected_jump++; continue; }
+					bool near = Norm(Sub(Mv(world_from_imu, found.t_head), exp)) < tol;
+					if (!near && hint && hint[s]) near = Norm(Sub(found.t_head, *hint[s])) < tol;
+					if (!near) { rejected_jump++; continue; }
 				}
 				used = trial;
 				result[s] = found;
@@ -681,6 +711,74 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 				}
 			}
 		}
+	}
+	// Few LEDs: a controller without a pose this frame, whose pose the filter predicts. Each facing
+	// LED's predicted spot takes the nearest unused dot if it is clearly the nearest; with 2 or more
+	// such dots the filter gets them one by one (it rejects any that disagree with its prediction).
+	for (int s = 0; s < 2; s++) {
+		dots[s].clear();
+		if (result[s].valid || !hint || !hint[s] || !hint_R || !hint_R[s] || models_[s].n == 0) continue;
+		struct Cand { double d; int led, blob; };
+		std::vector<Cand> cand;
+		for (size_t ci = 0; ci < cams_.size(); ci++) {
+			const Cam &c = cams_[ci];
+			Mat3d Rt = T(c.R_ic);
+			for (int l = 0; l < models_[s].n; l++) {
+				double x, y;
+				bool facing;
+				if (!ProjectLed(Rt, c.t_ic, *hint_R[s], *hint[s], models_[s].p[l], models_[s].nrm[l], x, y, facing) || !facing)
+					continue;
+				double b1 = 1e9, b2 = 1e9;
+				int bi = -1;
+				for (size_t b = 0; b < blobs_.size(); b++) {
+					if (blobs_[b].cam != (int)ci || used[b] || blobs_[b].ray.z <= 0) continue;
+					double d = std::hypot((blobs_[b].ray.x / blobs_[b].ray.z - x) * c.fx, (blobs_[b].ray.y / blobs_[b].ray.z - y) * c.fy);
+					if (d < b1) { b2 = b1; b1 = d; bi = (int)b; }
+					else if (d < b2) b2 = d;
+				}
+				if (bi >= 0 && b1 < dot_tol_px && b2 > 2 * b1 + 2) cand.push_back({b1, l, bi});
+			}
+		}
+		std::sort(cand.begin(), cand.end(), [](const Cand &a, const Cand &b) { return a.d < b.d; });
+		std::vector<char> taken(blobs_.size(), 0);
+		std::vector<int> pick;
+		for (auto &cd : cand)
+			if (!taken[cd.blob]) { taken[cd.blob] = 1; pick.push_back((int)(&cd - cand.data())); }
+		if (pick.size() < 2) continue;
+		for (int k : pick) {
+			const Blob &b = blobs_[cand[k].blob];
+			const Cam &c = cams_[b.cam];
+			dots[s].push_back({c.t_ic, Mv(c.R_ic, b.ray), cand[k].led});
+			used[cand[k].blob] = 1;
+		}
+		dot_frames[s]++;
+		dot_count[s] += dots[s].size();
+	}
+
+	// Bright dots no controller explains (room lights, for the light map): unused LED-sized dots
+	// and the big ones, minus anything whose ray passes close to where a controller is or should be
+	// (its unmatched LEDs).
+	lights.clear();
+	{
+		Vec3 ctl[4];
+		int nctl = 0;
+		for (int s = 0; s < 2; s++) {
+			if (result[s].valid) ctl[nctl++] = result[s].t_head;
+			if (hint && hint[s]) ctl[nctl++] = *hint[s];
+		}
+		auto add = [&](const Blob &b) {
+			const Cam &c = cams_[b.cam];
+			Vec3 d = Mv(c.R_ic, b.ray);
+			for (int k = 0; k < nctl; k++) {
+				Vec3 w = Sub(ctl[k], c.t_ic);
+				double t = Dot(w, d);
+				if (t > 0 && Norm(Sub(w, Scale(d, t))) < light_exclude_m) return;
+			}
+			lights.push_back({b.cam, c.t_ic, d, b.size});
+		};
+		for (size_t i = 0; i < blobs_.size(); i++)
+			if (!used[i]) add(blobs_[i]);
+		for (auto &b : big_) add(b);
 	}
 	std::lock_guard<std::mutex> l(mutex_);
 	for (int s = 0; s < 2; s++) {

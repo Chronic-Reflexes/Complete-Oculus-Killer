@@ -45,7 +45,7 @@ public:
 	// velocity" for fast curved motion.
 	void ProcessFrame(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5],
 	                  int64_t frame_us, const Mat3d &imu_from_world_head, const Mat3d *ctrl_world[2],
-	                  const Vec3 *hint[2] = nullptr);
+	                  const Vec3 *hint[2] = nullptr, const Mat3d *hint_R[2] = nullptr);
 
 	ConstellationPose Get(int side);
 	bool verbose = false, debug_side = false;
@@ -57,6 +57,19 @@ public:
 	int cam_err_n[5] = {0}, cam_solo[5] = {0};
 	uint64_t blob_per_cam[5] = {0};
 	uint64_t frames = 0, blobs_seen = 0, acquisitions = 0, tracked = 0;
+	// After ProcessFrame: bright dots no controller explains (room lights). Ray origin (camera
+	// position) and unit direction in the headset IMU frame; cam = calibration index.
+	struct LightObs { int cam; Vec3 o, d; int size; };
+	std::vector<LightObs> lights;
+	double light_exclude_m = 0.25; // dots whose ray passes this close to a controller are its LEDs
+	// After ProcessFrame: a controller with no pose this frame but a predicted one (hint + hint_R,
+	// headset IMU frame) gets the dots found at its predicted LED positions, for the filter to use
+	// directly - only when 2 or more match (one dot alone is too easily the wrong LED).
+	struct DotObs { Vec3 o, d; int led; }; // camera position, unit ray (headset IMU frame), LED index
+	std::vector<DotObs> dots[2];
+	double dot_tol_px = 12.0;
+	uint64_t dot_frames[2] = {0, 0}, dot_count[2] = {0, 0};
+	Vec3 LedPos(int side, int led) const { return models_[side].p[led]; }
 
 private:
 	struct Cam {
@@ -86,6 +99,7 @@ private:
 	std::vector<Cam> cams_;
 	Model models_[2];
 	std::vector<Blob> blobs_;
+	std::vector<Blob> big_; // dots too big to be LEDs (lamps)
 	std::mutex mutex_;
 	ConstellationPose last_[2];
 	int64_t last_ok_us_[2] = {0, 0};

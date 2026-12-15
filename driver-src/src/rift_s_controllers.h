@@ -43,6 +43,9 @@ public:
 	bool Start();
 	void Stop();
 
+	// accelerometer offset (controller frame, m/s^2) learned by the controller's Kalman filter;
+	// used for this class's own orientation (tilt) too
+	void SetAccelOffset(int side, const Vec3 &b);
 	ControllerState Get(int side);
 	// Raw recording for offline filter work: every IMU sample (factory-calibrated accel m/s^2,
 	// gyro rad/s, host time) of both controllers into <path>; empty path stops.
@@ -87,7 +90,6 @@ private:
 		Vec3 rest_sum;
 		int rest_n = 0;
 		double hold_t = 0, rest_dur = 0;
-		std::vector<Vec3> cal_pts;
 		double bias_t = 0;
 		uint64_t diag_n = 0, diag_still = 0;
 		double diag_lin = 0, diag_g = 0;
@@ -116,7 +118,6 @@ private:
 	void ReadJsonChunk(Ctrl &c, uint64_t device_id);
 	void OnJsonReply(Ctrl &c, uint64_t device_id, bool ok, const uint8_t *d, int len);
 	bool ParseCalibration(Ctrl &c);
-	void AccelCalStep(Ctrl &c);
 	void SaveOffsets(Ctrl &c);
 	void HandleImu(Ctrl &c, uint32_t ts, const int16_t a[3], const int16_t g[3]);
 

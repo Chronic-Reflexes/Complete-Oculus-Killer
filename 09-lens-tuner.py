@@ -148,7 +148,7 @@ class Passthrough:
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "driver", "deoculus", "tuning.json")
 DEFAULTS = {"ipd_mm": 63.5, "map_scale": 1.0, "map_k1": 0.0, "map_k2": 0.0, "map_shift_y": 0.0, "map_shift_nasal": 0.0, "map_center": 0.0, "prediction_scale": 1.0, "gyro_gain": 1.016, "slam_position": 1,
-            "neck_forward_m": 0.0, "neck_up_m": 0.0, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 1}
+            "neck_forward_m": 0.0, "neck_up_m": 0.0, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 1, "controller_dots": 1}
 SLIDERS = [  # key, label, min, max, resolution
     ("ipd_mm", "IPD - distance between your pupils (mm), Meta default 63.5", 56.0, 72.0, 0.5),
     ("map_scale", "Lens map: overall size (1 = Meta)", 0.90, 1.10, 0.002),
@@ -165,6 +165,7 @@ SLIDERS = [  # key, label, min, max, resolution
     ("controller_filter", "Controller tracking (1 = Kalman filter, 0 = previous method)", 0, 1, 1),
     ("slam_mid_exposure", "Head-tracking frame time (1 = middle of exposure, 0 = start)", 0, 1, 1),
     ("auto_exposure", "Head-tracking camera auto-exposure (1 = on, 0 = fixed)", 0, 1, 1),
+    ("controller_dots", "Controller frames with only 2-4 LEDs visible (1 = used, 0 = ignored)", 0, 1, 1),
     ("controller_smoothing", "Controller jitter smoothing (1 = default; higher = smoother, lower = crisper)", 0.3, 4.0, 0.1),
 ]
 # retired experiments: always written at their neutral values

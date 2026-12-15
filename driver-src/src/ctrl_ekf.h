@@ -99,6 +99,8 @@ struct Params {
 	double rot_sigma = 0.06;     // camera orientation noise (rad)
 	double gate = 60.0;          // reject fixes whose Mahalanobis distance exceeds this
 	double relock_m = 0.25;      // a fix further than this from the estimate restarts the filter (if repeated)
+	double dot_sigma = 0.004;    // single LED dot: direction noise (rad), times its distance
+	double dot_gate = 16.0;      // a dot further than this (Mahalanobis, 2 dof) from its LED's prediction is skipped
 };
 
 struct State {
@@ -173,6 +175,34 @@ public:
 		return e;
 	}
 
+	// One LED dot seen by one camera: the camera ray (world origin + unit direction) and which LED
+	// it is (its position in the LED-model frame).
+	struct Dot { V3 o, d, led; };
+	// A camera frame with too few LEDs for a pose of its own (2-4): each dot pulls the estimate so
+	// that its LED lies on the ray. Exposed at host time t. Nothing happens unless at least two dots
+	// agree with the prediction (one dot alone is too easily the wrong LED). Returns dots used.
+	int FixDots(int64_t t, const Dot *dots, int n)
+	{
+		if (!ok_ || n < 2) return 0;
+		size_t k = snaps_.size();
+		while (k > 0 && snaps_[k - 1].t > t) k--;
+		if (k == 0) return 0; // older than our history
+		State st = snaps_[k - 1];
+		const Sample *nx = NextSample(st.t);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w);
+		int used = ApplyDots(st, dots, n);
+		if (used == 0) return 0;
+		snaps_.resize(k - 1);
+		snaps_.push_back(st);
+		for (const Sample &smp : hist_)
+			if (smp.t > t) {
+				Propagate(st, smp.t, smp.a, smp.w);
+				snaps_.push_back(st);
+			}
+		s_ = st;
+		return used;
+	}
+
 	// Small copy of what's needed to output a pose; cheap to copy, so readers on other threads
 	// never have to wait for a fix's replay.
 	struct Snap {
@@ -213,6 +243,13 @@ public:
 	void PoseAt(int64_t t, V3 *origin, M3 *R, V3 *vel, V3 *angvel_body) const { PoseFrom(MakeSnap(), t, origin, R, vel, angvel_body); }
 
 	int64_t LastFixTime() const { return last_fix_t_; }
+	// offsets learned in an earlier session: the filter starts from these instead of zero
+	void SetOffsets(const V3 &bg, const V3 &ba)
+	{
+		keep_bg_ = bg;
+		keep_ba_ = ba;
+		if (ok_) { s_.bg = bg; s_.ba = ba; }
+	}
 	int rejected = 0, relocks = 0;
 
 private:
@@ -400,6 +437,98 @@ private:
 		clamp3(s.ba, 2.0);
 		last_fix_t_ = s.t;
 		return e;
+	}
+
+	// residual (2 numbers: the LED's offset from the ray, across it) and its 2x15 Jacobian
+	bool DotRows(const State &s, const Dot &dt, double r[2], double H[2 * 15], double &var) const
+	{
+		V3 q = sub(dt.led, imu_pos);
+		V3 w = sub(add(s.p, mv(s.R, q)), dt.o);
+		double range = w.x * dt.d.x + w.y * dt.d.y + w.z * dt.d.z;
+		if (range < 0.1) return false;
+		// two unit directions across the ray
+		V3 a = std::fabs(dt.d.x) < 0.6 ? V3{1, 0, 0} : V3{0, 1, 0};
+		double ad = a.x * dt.d.x + a.y * dt.d.y + a.z * dt.d.z;
+		V3 b1 = sub(a, scl(dt.d, ad));
+		b1 = scl(b1, 1 / nrm(b1));
+		V3 b2{dt.d.y * b1.z - dt.d.z * b1.y, dt.d.z * b1.x - dt.d.x * b1.z, dt.d.x * b1.y - dt.d.y * b1.x};
+		const V3 bs[2] = {b1, b2};
+		// LED = p + R q ; d LED = dp - R [q]x dtheta
+		M3 RQ = mm(s.R, skew(q));
+		std::memset(H, 0, sizeof(double) * 2 * 15);
+		for (int i = 0; i < 2; i++) {
+			const V3 &b = bs[i];
+			r[i] = -(b.x * w.x + b.y * w.y + b.z * w.z); // measured offset is 0
+			H[i * 15 + 0] = b.x; H[i * 15 + 1] = b.y; H[i * 15 + 2] = b.z;
+			for (int j = 0; j < 3; j++)
+				H[i * 15 + 6 + j] = -(b.x * RQ.m[j] + b.y * RQ.m[3 + j] + b.z * RQ.m[6 + j]);
+		}
+		double sg = prm.dot_sigma * range;
+		var = sg * sg;
+		return true;
+	}
+	// 2x2 innovation covariance S = H P H^T + var I, and P H^T (15x2)
+	static bool Innov(const State &s, const double H[2 * 15], double var, double PHt[15 * 2], double Si[4])
+	{
+		for (int i = 0; i < 15; i++)
+			for (int j = 0; j < 2; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += s.P[i * 15 + k] * H[j * 15 + k];
+				PHt[i * 2 + j] = sum;
+			}
+		double S[4];
+		for (int i = 0; i < 2; i++)
+			for (int j = 0; j < 2; j++) {
+				double sum = 0;
+				for (int k = 0; k < 15; k++) sum += H[i * 15 + k] * PHt[k * 2 + j];
+				S[i * 2 + j] = sum + (i == j ? var : 0);
+			}
+		double det = S[0] * S[3] - S[1] * S[2];
+		if (det <= 1e-18) return false;
+		Si[0] = S[3] / det; Si[1] = -S[1] / det; Si[2] = -S[2] / det; Si[3] = S[0] / det;
+		return true;
+	}
+	int ApplyDots(State &s, const Dot *dots, int n)
+	{
+		// long without a fix, the estimate may be far off; a few dots can't put that right safely
+		if (s.t - last_fix_t_prev_ > 300000) return 0;
+		double r[2], H[2 * 15], var, PHt[15 * 2], Si[4];
+		auto maha = [&](const double *rr) { return rr[0] * (Si[0] * rr[0] + Si[1] * rr[1]) + rr[1] * (Si[2] * rr[0] + Si[3] * rr[1]); };
+		// first: do at least two dots agree with the prediction?
+		bool ok[16] = {false};
+		int agree = 0;
+		for (int i = 0; i < n && i < 16; i++)
+			if (DotRows(s, dots[i], r, H, var) && Innov(s, H, var, PHt, Si) && maha(r) < prm.dot_gate) { ok[i] = true; agree++; }
+		if (agree < 2) { rejected++; return 0; }
+		int used = 0;
+		for (int i = 0; i < n && i < 16; i++) {
+			if (!ok[i] || !DotRows(s, dots[i], r, H, var) || !Innov(s, H, var, PHt, Si)) continue;
+			if (maha(r) > prm.dot_gate) continue;
+			double K[15 * 2], dx[15];
+			for (int a = 0; a < 15; a++) {
+				K[a * 2 + 0] = PHt[a * 2] * Si[0] + PHt[a * 2 + 1] * Si[2];
+				K[a * 2 + 1] = PHt[a * 2] * Si[1] + PHt[a * 2 + 1] * Si[3];
+				dx[a] = K[a * 2] * r[0] + K[a * 2 + 1] * r[1];
+			}
+			s.p = add(s.p, {dx[0], dx[1], dx[2]});
+			s.v = add(s.v, {dx[3], dx[4], dx[5]});
+			s.R = mm(s.R, expso3({dx[6], dx[7], dx[8]}));
+			orthonormalize(s.R);
+			s.bg = add(s.bg, {dx[9], dx[10], dx[11]});
+			s.ba = add(s.ba, {dx[12], dx[13], dx[14]});
+			static thread_local double Pn[15 * 15];
+			for (int a = 0; a < 15; a++)
+				for (int b = 0; b < 15; b++)
+					Pn[a * 15 + b] = s.P[a * 15 + b] - (K[a * 2] * PHt[b * 2] + K[a * 2 + 1] * PHt[b * 2 + 1]);
+			for (int a = 0; a < 15; a++)
+				for (int b = 0; b < 15; b++) s.P[a * 15 + b] = 0.5 * (Pn[a * 15 + b] + Pn[b * 15 + a]);
+			used++;
+		}
+		if (used >= 2) {
+			last_fix_t_ = s.t;
+			last_fix_t_prev_ = s.t;
+		}
+		return used;
 	}
 
 	static void Mul15(const double *A, const double *B, double *C)

@@ -10,6 +10,8 @@
 #include "slam_tracker.h"
 #include "rift_s_controllers.h"
 #include "constellation.h"
+#include "light_map.h"
+#include <array>
 #include <vector>
 #include <algorithm>
 
@@ -83,6 +85,11 @@ bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out);
 int64_t TouchTimeOffsetUs(void *touch);
 void TouchImu(void *touch, int64_t host_us, const double a[3], const double g[3]);
 void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams);
+// filter-predicted pose (LED-model origin + world <- model rotation); false without a recent fix
+bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]);
+// a few LED dots (world rays + LED positions in the model) for the filter; returns dots used
+int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots);
+std::atomic<bool> g_controller_dots{true}; // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 
@@ -180,6 +187,7 @@ public:
 			if (ctrls_) {
 				leds_ = std::make_unique<ConstellationTracker>([](const std::string &msg) { Log("%s", msg.c_str()); });
 				if (!leds_->LoadCameras(DriverRoot() + "\\slam\\rifts_calib_5.json")) leds_.reset();
+				if (leds_) lights_ = std::make_unique<LightMap>([](const std::string &msg) { Log("%s", msg.c_str()); });
 			}
 			cam_->Start();
 		}
@@ -292,15 +300,34 @@ public:
 		// where each controller should be now, from its accelerometer-bridged estimate -> head frame
 		Vec3 hint_h[2];
 		const Vec3 *hint[2] = {nullptr, nullptr};
+		Mat3d hintR_h[2];
+		const Mat3d *hint_R[2] = {nullptr, nullptr}; // with rotation (filter): for frames with few LEDs
 		for (int sd = 0; sd < 2; sd++) {
 				Vec3 pw;
 				void *tp = touch_ptr_[sd].load();
-				if (tp && TouchPredictAt(tp, frame_host_us, &pw)) {
+				Mat3d Rw;
+				if (tp && g_controller_dots.load() && TouchPredictPoseAt(tp, frame_host_us, &pw, Rw.m)) {
+					hint_h[sd] = MatVec(R_hw, {pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z});
+					hint[sd] = &hint_h[sd];
+					hintR_h[sd] = MatMul3(R_hw, Rw);
+					hint_R[sd] = &hintR_h[sd];
+				} else if (tp && TouchPredictAt(tp, frame_host_us, &pw)) {
 					hint_h[sd] = MatVec(R_hw, {pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z});
 					hint[sd] = &hint_h[sd];
 				}
 			}
-		leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint);
+		leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint, hint_R);
+		// frames with only 2-4 LEDs of a controller: its dots go to the filter one by one
+		for (int sd = 0; sd < 2; sd++) {
+			if (leds_->dots[sd].size() < 2) continue;
+			void *tp = touch_ptr_[sd].load();
+			if (!tp) continue;
+			std::vector<std::array<Vec3, 3>> dw;
+			for (auto &d : leds_->dots[sd])
+				dw.push_back({Add3(p_imu, MatVec(R_wh, d.o)), MatVec(R_wh, d.d), leds_->LedPos(sd, d.led)});
+			TouchDots(tp, frame_host_us, dw);
+		}
+		if (lights_) lights_->Update(frame_us, p_imu, R_wh, leds_->lights); // measure only, for now
 		auto host_now = std::chrono::steady_clock::now();
 		std::lock_guard<std::mutex> lk(opt_mutex_);
 		for (int sd = 0; sd < 2; sd++) {
@@ -1350,6 +1377,10 @@ private:
 			if (sm < 0.3) sm = 0.3;
 			if (sm > 4.0) sm = 4.0;
 			g_controller_smoothing = sm;
+			double cd = 1;
+			JsonNumber(j, "controller_dots", cd);
+			if ((cd > 0.5) != g_controller_dots.load()) Log("[deoculus] controller frames with 2-4 LEDs: %s", cd > 0.5 ? "used" : "ignored");
+			g_controller_dots = cd > 0.5;
 		}
 		if (gyg < 0.95 || gyg > 1.05) gyg = 1.016;
 		if (dev_) dev_->SetGyroGain(gyg);
@@ -1387,6 +1418,7 @@ public:
 private:
 	std::unique_ptr<RiftSControllers> ctrls_;
 	std::unique_ptr<ConstellationTracker> leds_;
+	std::unique_ptr<LightMap> lights_; // room lights as reference points (measuring only)
 	double scale_cam_ = 0, scale_gyro_ = 0, scale_prev_cam_ = 0, scale_prev_gyro_ = 0;
 	int64_t scale_prev_t_ = 0;
 	bool scale_have_prev_ = false;
@@ -1615,7 +1647,7 @@ public:
 	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams)
 	{
 		std::lock_guard<std::mutex> lk(filt_mutex_);
-		if (!filt_imu_set_ && imu_pos_ok_) { filt_.imu_pos = {imu_pos_.x, imu_pos_.y, imu_pos_.z}; filt_imu_set_ = true; }
+		if (!filt_imu_set_ && imu_pos_ok_) { filt_.imu_pos = {imu_pos_.x, imu_pos_.y, imu_pos_.z}; filt_imu_set_ = true; LoadOffsets(); }
 		if (!filt_imu_set_) return; // need the IMU position in the LED model first
 		ekf::M3 Rm;
 		for (int i = 0; i < 9; i++) Rm.m[i] = R[i];
@@ -1626,11 +1658,41 @@ public:
 			filt_.prm.pos_sigma = def.pos_sigma * sm;
 			filt_.prm.rot_sigma = def.rot_sigma * sm;
 		}
-		// the step this fix causes in the output (same host time before/after), to blend it in
+		double e = -1;
+		Blended([&] { e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams); });
+		if (e >= 0) {
+			std::lock_guard<std::mutex> lk(pub_mutex_);
+			fe_sum_ += e; fe_n_++; if (e > fe_max_) fe_max_ = e;
+			fe_rej_ = filt_.rejected; fe_rel_ = filt_.relocks;
+		}
+	}
+	// A frame with only 2-4 of this controller's LEDs: the dots one by one (caller: camera thread)
+	int FiltDots(int64_t t, const std::vector<std::array<Vec3, 3>> &dots)
+	{
+		std::lock_guard<std::mutex> lk(filt_mutex_);
+		if (!filt_imu_set_ || !filt_.Ok()) return 0;
+		std::vector<ekf::Filter::Dot> d;
+		for (auto &x : dots) d.push_back({{x[0].x, x[0].y, x[0].z}, {x[1].x, x[1].y, x[1].z}, {x[2].x, x[2].y, x[2].z}});
+		{
+			ekf::Params def;
+			filt_.prm.dot_sigma = def.dot_sigma * g_controller_smoothing.load();
+		}
+		int used = 0;
+		Blended([&] { used = filt_.FixDots(t, d.data(), (int)d.size()); });
+		std::lock_guard<std::mutex> lk2(pub_mutex_);
+		dot_frames_++;
+		if (used) { dot_used_frames_++; dot_used_ += used; }
+		return used;
+	}
+	int dot_frames_ = 0, dot_used_frames_ = 0, dot_used_ = 0;
+	// Run a filter update and blend the step it causes in the output (same host time before and
+	// after) in over kBlendTau. Caller holds filt_mutex_.
+	template <class F> void Blended(F apply)
+	{
 		int64_t th = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
 		                 std::chrono::steady_clock::now().time_since_epoch()).count();
 		ekf::Filter::Snap sb = filt_.MakeSnap();
-		double e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams);
+		apply();
 		Publish();
 		if (sb.ok) {
 			ekf::Filter::Snap sa = filt_.MakeSnap();
@@ -1649,13 +1711,44 @@ public:
 			}
 			res_t_ = th;
 		}
-		if (e >= 0) {
-			std::lock_guard<std::mutex> lk(pub_mutex_);
-			fe_sum_ += e; fe_n_++; if (e > fe_max_) fe_max_ = e;
-			fe_rej_ = filt_.rejected; fe_rel_ = filt_.relocks;
-		}
 	}
-	int fe_rej_ = 0, fe_rel_ = 0;
+	int fe_rej_ = 0, fe_rel_ = 0, rel_prev_ = 0;
+	// Offsets the filter learned (gyro, accelerometer), kept between sessions per controller in
+	// controllers\filter_offsets_<id>.txt; saved only after a healthy stretch of tracking.
+	uint64_t dev_id_ = 0;
+	std::string OffsetsPath() const
+	{
+		char fn[80];
+		std::snprintf(fn, sizeof(fn), "\\controllers\\filter_offsets_%016llx.txt", (unsigned long long)dev_id_);
+		return DriverRoot() + fn;
+	}
+	void LoadOffsets() // caller holds filt_mutex_
+	{
+		RiftSControllers *cs = hmd_->Controllers();
+		if (!cs) return;
+		dev_id_ = cs->Get(side_).device_id;
+		if (!dev_id_) return;
+		double v[6];
+		FILE *f = std::fopen(OffsetsPath().c_str(), "r");
+		if (!f) return;
+		int n = std::fscanf(f, "%lf %lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+		std::fclose(f);
+		ekf::V3 bg{v[0], v[1], v[2]}, ba{v[3], v[4], v[5]};
+		if (n != 6 || ekf::nrm(bg) > 0.05 || ekf::nrm(ba) > 1.5) return;
+		filt_.SetOffsets(bg, ba);
+		cs->SetAccelOffset(side_, {ba.x, ba.y, ba.z});
+		Log("[deoculus] %s controller: starting from learned offsets gyro %.4f %.4f %.4f, accel %.3f %.3f %.3f",
+		    side_ == 0 ? "left" : "right", bg.x, bg.y, bg.z, ba.x, ba.y, ba.z);
+	}
+	void SaveOffsets(const ekf::V3 &bg, const ekf::V3 &ba)
+	{
+		if (!dev_id_) return;
+		if (FILE *f = std::fopen(OffsetsPath().c_str(), "w")) {
+			std::fprintf(f, "%.6f %.6f %.6f %.5f %.5f %.5f\n", bg.x, bg.y, bg.z, ba.x, ba.y, ba.z);
+			std::fclose(f);
+		}
+		if (RiftSControllers *cs = hmd_->Controllers()) cs->SetAccelOffset(side_, {ba.x, ba.y, ba.z});
+	}
 	static constexpr double kBlendTau = 0.05; // s
 	ekf::V3 res_p_, res_r_; // correction not yet shown (world)
 	int64_t res_t_ = 0;
@@ -1701,12 +1794,35 @@ public:
 				Log("[deoculus] %s controller filter: camera vs prediction avg %.1f mm, max %.1f mm | learned gyro offset %.4f %.4f %.4f, accel offset %.3f %.3f %.3f | rejected %d, relocks %d",
 				    side_ == 0 ? "left" : "right", 1000 * fe_sum_ / fe_n_, 1000 * fe_max_, st.bg.x, st.bg.y, st.bg.z, st.ba.x, st.ba.y,
 				    st.ba.z, fe_rej_, fe_rel_);
+				// a healthy stretch (plenty of fixes, small prediction errors, no re-lock): its learned
+				// offsets are trustworthy - keep them for next session, and give the accelerometer
+				// offset to the controller's own tilt estimate too
+				const bool healthy = fe_n_ >= 60 && fe_sum_ / fe_n_ < 0.010 && fe_max_ < 0.10 && fe_rel_ == rel_prev_ &&
+				                     ekf::nrm(st.ba) < 1.5 && ekf::nrm(st.bg) < 0.05;
+				rel_prev_ = fe_rel_;
+				if (healthy) SaveOffsets(st.bg, st.ba);
 				fe_sum_ = fe_max_ = 0; fe_n_ = 0;
+				if (dot_frames_)
+					Log("[deoculus] %s controller: %d frame(s) with 2-4 LEDs, %d used (%.1f dots each)", side_ == 0 ? "left" : "right",
+					    dot_frames_, dot_used_frames_, dot_used_frames_ ? (double)dot_used_ / dot_used_frames_ : 0.0);
+				dot_frames_ = dot_used_frames_ = dot_used_ = 0;
 			}
 		}
 		return true;
 	}
 
+	bool PredictPoseAt(int64_t host_us, Vec3 *out, double Rout[9])
+	{
+		if (!g_controller_filter) return false;
+		ekf::Filter::Snap sn = GetPub();
+		if (!sn.ok || host_us - sn.last_fix > 300000) return false;
+		ekf::V3 o;
+		ekf::M3 R;
+		ekf::Filter::PoseFrom(sn, host_us, &o, &R, nullptr, nullptr);
+		*out = {o.x, o.y, o.z};
+		for (int i = 0; i < 9; i++) Rout[i] = R.m[i];
+		return true;
+	}
 	bool PredictAt(int64_t host_us, Vec3 *out)
 	{
 		if (g_controller_filter) {
@@ -2067,6 +2183,8 @@ private:
 };
 
 bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out) { return static_cast<RiftSTouch *>(touch)->PredictAt(host_us, out); }
+bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]) { return static_cast<RiftSTouch *>(touch)->PredictPoseAt(host_us, p, R); }
+int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots) { return static_cast<RiftSTouch *>(touch)->FiltDots(host_us, dots); }
 int64_t TouchTimeOffsetUs(void *touch) { return static_cast<RiftSTouch *>(touch)->TimeOffsetUs(); }
 void TouchImu(void *touch, int64_t t, const double a[3], const double g[3]) { static_cast<RiftSTouch *>(touch)->FiltImu(t, a, g); }
 void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams); }
