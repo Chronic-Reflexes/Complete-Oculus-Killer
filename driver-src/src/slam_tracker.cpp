@@ -207,7 +207,7 @@ void SlamTracker::PushFrames(int64_t t_ns, const uint8_t *const *images, int wid
 	{
 		std::lock_guard<std::mutex> l(q_mutex_);
 		if (quit_ || feeder_done_) return;
-		if (t_ns <= last_frame_ns_) return; // Basalt asserts on non-increasing frame times
+		if (t_ns <= last_frame_ns_) { frames_out_of_order++; return; } // Basalt asserts on non-increasing frame times
 		last_frame_ns_ = t_ns;
 		frame_q_.push_back(std::move(f));
 		got_frame_ = true;

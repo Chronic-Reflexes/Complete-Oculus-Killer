@@ -24,6 +24,7 @@ struct ConstellationPose {
 	int leds = 0;              // LEDs matched
 	double rms_px = 0;
 	int cams = 0;
+	int cam_mask = 0;          // which cameras (bit = calibration index: 0 front-left, 1 front-right, 2 side-left, 3 side-right, 4 top)
 };
 
 class ConstellationTracker {
@@ -68,8 +69,13 @@ public:
 	struct DotObs { Vec3 o, d; int led; }; // camera position, unit ray (headset IMU frame), LED index
 	std::vector<DotObs> dots[2];
 	double dot_tol_px = 12.0;
+	bool soft_handover = true; // weight dots by image position and LEDs per camera (see Refine)
 	uint64_t dot_frames[2] = {0, 0}, dot_count[2] = {0, 0};
 	Vec3 LedPos(int side, int led) const { return models_[side].p[led]; }
+	// After ProcessFrame, for the camera-overlap panel: per controller and camera, how many of its
+	// facing LEDs have a dot within 30 px of where its pose (or the filter's prediction) puts them -
+	// including cameras the fit didn't use (a calibration mismatch keeps their dots out of the fit).
+	int vis[2][5] = {{0}};
 
 private:
 	struct Cam {
@@ -90,6 +96,8 @@ private:
 	};
 	void Log(const char *fmt, ...);
 	void FindBlobs(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5]);
+	Blob MakeBlob(double u, double v, int ci, int size) const; // pixel -> blob with its unit ray
+	std::vector<int> core_id; // FindBlobs scratch
 	bool Acquire(int side, const std::vector<int> &cluster, const Mat3d &imu_from_world, const Mat3d &ctrl_world,
 	             ConstellationPose &out);
 	bool Refine(int side, const ConstellationPose &guess, ConstellationPose &out, std::vector<char> &used,

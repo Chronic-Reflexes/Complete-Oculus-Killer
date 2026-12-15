@@ -181,16 +181,42 @@ ConstellationPose ConstellationTracker::Get(int side)
 	return last_[side];
 }
 
+ConstellationTracker::Blob ConstellationTracker::MakeBlob(double u, double v, int ci, int size) const
+{
+	const Cam &c = cams_[ci];
+	Blob b;
+	b.u = u;
+	b.v = v;
+	b.cam = ci;
+	b.size = size;
+	// Kannala-Brandt (KB4) undistortion -> unit ray
+	double mx = (b.u - c.cx) / c.fx, my = (b.v - c.cy) / c.fy, rd = std::sqrt(mx * mx + my * my);
+	double th = rd;
+	for (int it = 0; it < 12; it++) {
+		double t2 = th * th;
+		double f = th * (1 + t2 * (c.k[0] + t2 * (c.k[1] + t2 * (c.k[2] + t2 * c.k[3])))) - rd;
+		double df = 1 + t2 * (3 * c.k[0] + t2 * (5 * c.k[1] + t2 * (7 * c.k[2] + t2 * 9 * c.k[3])));
+		th -= f / df;
+	}
+	double s = rd > 1e-9 ? std::sin(th) / rd : 1.0;
+	b.ray = {mx * s, my * s, std::cos(th)};
+	b.ray = Mv(Exp({-cam_corr_[ci][1], cam_corr_[ci][0], 0}), b.ray); // learned pointing correction
+	return b;
+}
+
 void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5])
 {
 	blobs_.clear();
 	big_.clear();
 	std::vector<uint8_t> seen(640 * 480);
-	std::vector<int> stack;
+	std::vector<int> stack, pix;
+	core_id.assign(640 * 480, -2);
 	for (size_t ci = 0; ci < cams_.size(); ci++) {
 		const Cam &c = cams_[ci];
-		int y0 = (exposure[c.fw_id] + 275) / 38;
-		y0 = std::max(8, std::min(375, y0));
+		// controller-exposure frames: the image is always in rows 40-519 (RiftSCamera::kCtrlViewY);
+		// the exposure-based formula used for head-tracking frames gave row 8 here (32 px off)
+		(void)exposure;
+		const int y0 = 40;
 		int x0 = c.fw_id * 640;
 		if (x0 + 640 > width || y0 + 480 > height) continue;
 		std::fill(seen.begin(), seen.end(), 0);
@@ -198,17 +224,21 @@ void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, 
 			const uint8_t *row = img + (size_t)(y0 + y) * stride + x0;
 			for (int x = 0; x < 640; x++) {
 				if (row[x] < 100 || seen[y * 640 + x]) continue;
-				// flood fill this bright spot
+				// flood fill this bright spot (keeping its pixels, to look inside big ones below)
 				double sw = 0, sx = 0, sy = 0;
-				int n = 0;
+				int n = 0, peak = 0;
 				stack.clear();
+				pix.clear();
 				stack.push_back(y * 640 + x);
 				seen[y * 640 + x] = 1;
 				while (!stack.empty()) {
 					int idx = stack.back();
 					stack.pop_back();
+					pix.push_back(idx);
 					int py = idx / 640, px = idx % 640;
-					double v = img[(size_t)(y0 + py) * stride + x0 + px];
+					int vi = img[(size_t)(y0 + py) * stride + x0 + px];
+					double v = vi;
+					if (vi > peak) peak = vi;
 					double w = v - cent_sub; // weight above the background, so pixels near the cut-off barely count
 					if (w < 0) w = 0;
 					sw += w; sx += w * px; sy += w * py;
@@ -222,24 +252,54 @@ void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, 
 						stack.push_back(id2);
 					}
 				}
-				if (n < 3 || n > 3000 || sw <= 0) continue; // noise / whole windows
-				Blob b;
-				b.u = sx / sw;
-				b.v = sy / sw;
-				b.cam = (int)ci;
-				b.size = n;
-				// Kannala-Brandt (KB4) undistortion -> unit ray
-				double mx = (b.u - c.cx) / c.fx, my = (b.v - c.cy) / c.fy, rd = std::sqrt(mx * mx + my * my);
-				double th = rd;
-				for (int it = 0; it < 12; it++) {
-					double t2 = th * th;
-					double f = th * (1 + t2 * (c.k[0] + t2 * (c.k[1] + t2 * (c.k[2] + t2 * c.k[3])))) - rd;
-					double df = 1 + t2 * (3 * c.k[0] + t2 * (5 * c.k[1] + t2 * (7 * c.k[2] + t2 * 9 * c.k[3])));
-					th -= f / df;
+				if (n < 3 || n > 6000 || sw <= 0) continue; // noise / whole windows
+				// A controller close to a camera: the whole ring glows (light carried through the
+				// plastic) and joins neighbouring LEDs into one big arc. Each LED is still a bright
+				// core inside it: split big spots into their cores. (A lamp is one big core.)
+				if (n > 60 && peak >= 200) {
+					const int T = peak >= 250 ? 230 : peak * 9 / 10;
+					struct Core { double sw = 0, sx = 0, sy = 0; int n = 0; };
+					std::vector<Core> cores;
+					for (int idx : pix) core_id[idx] = -1;
+					for (int idx : pix) {
+						if (core_id[idx] != -1 || img[(size_t)(y0 + idx / 640) * stride + x0 + idx % 640] < T) continue;
+						Core cr;
+						const int id = (int)cores.size();
+						stack.clear();
+						stack.push_back(idx);
+						core_id[idx] = id;
+						while (!stack.empty()) {
+							int q = stack.back();
+							stack.pop_back();
+							int py = q / 640, px = q % 640;
+							double w = img[(size_t)(y0 + py) * stride + x0 + px] - T + 1;
+							cr.sw += w; cr.sx += w * px; cr.sy += w * py; cr.n++;
+							const int nx[4] = {px - 1, px + 1, px, px}, ny[4] = {py, py, py - 1, py + 1};
+							for (int k = 0; k < 4; k++) {
+								if (nx[k] < 0 || nx[k] >= 640 || ny[k] < 0 || ny[k] >= 480) continue;
+								int q2 = ny[k] * 640 + nx[k];
+								if (!seen[q2] || core_id[q2] != -1) continue; // inside this spot only (seen), not yet assigned
+								if (img[(size_t)(y0 + ny[k]) * stride + x0 + nx[k]] < T) continue;
+								core_id[q2] = id;
+								stack.push_back(q2);
+							}
+						}
+						cores.push_back(cr);
+					}
+					for (int idx : pix) core_id[idx] = -2; // (done with this spot)
+					int led_cores = 0;
+					for (auto &cr : cores) led_cores += cr.n >= 2 && cr.n <= 400;
+					if (led_cores >= 2 || (n > 150 && led_cores >= 1)) {
+						for (auto &cr : cores) {
+							if (cr.n < 2) continue;
+							Blob b = MakeBlob(cr.sx / cr.sw, cr.sy / cr.sw, (int)ci, cr.n);
+							if (cr.n > 400) big_.push_back(b); // a lamp
+							else blobs_.push_back(b);
+						}
+						continue;
+					}
 				}
-				double s = rd > 1e-9 ? std::sin(th) / rd : 1.0;
-				b.ray = {mx * s, my * s, std::cos(th)};
-				b.ray = Mv(Exp({-cam_corr_[ci][1], cam_corr_[ci][0], 0}), b.ray); // learned pointing correction
+				Blob b = MakeBlob(sx / sw, sy / sw, (int)ci, n);
 				if (n > 150) big_.push_back(b); // a lamp, not an LED: kept only for the light map
 				else blobs_.push_back(b);
 			}
@@ -253,7 +313,7 @@ static bool ProjectLed(const Mat3d &R_ic_T, const Vec3 &t_ic, const Mat3d &R_h, 
 {
 	Vec3 Xi = Add(Mv(R_h, p), t_h);
 	Vec3 Xc = Mv(R_ic_T, Sub(Xi, t_ic));
-	if (Xc.z < 0.05) return false;
+	if (Xc.z < 0.03) return false;
 	x = Xc.x / Xc.z;
 	y = Xc.y / Xc.z;
 	Vec3 Nc = Mv(R_ic_T, Mv(R_h, nrm));
@@ -298,7 +358,33 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 			if (!better_exists) matches.push_back({taken[b], (int)b});
 		}
 	};
-	auto residuals = [&](const Mat3d &Rr, const Vec3 &tt, std::vector<double> &r) {
+	// Soft handover: each matched dot counts by where it sits in its camera's image (full weight in
+	// the middle, fading to 0.15 within 60 px of the edge, where the lens model is least accurate
+	// and LEDs get cut off) and by how many of this controller's LEDs that camera sees (a camera
+	// with 1-3 counts less: it is usually about to lose the controller). So a camera's say fades in
+	// and out as the controller crosses into or out of its view, instead of switching on and off.
+	// Normalized to an average of 1: only the balance between dots changes.
+	std::vector<double> wts;
+	auto weigh = [&]() {
+		wts.assign(matches.size(), 1.0);
+		if (!soft_handover || matches.empty()) return;
+		int per_cam[8] = {0};
+		for (auto &mt : matches) per_cam[blobs_[mt.blob].cam]++;
+		double sum = 0;
+		for (size_t i = 0; i < matches.size(); i++) {
+			const Blob &b = blobs_[matches[i].blob];
+			const double edge = std::min(std::min(b.u, 639.0 - b.u), std::min(b.v, 479.0 - b.v));
+			double e = std::max(0.0, std::min(1.0, edge / 60.0));
+			e = e * e * (3 - 2 * e); // smooth
+			const double w_edge = 0.15 + 0.85 * e;
+			const double w_cam = std::min(1.0, 0.2 + 0.2 * per_cam[b.cam]);
+			wts[i] = w_edge * w_cam;
+			sum += wts[i];
+		}
+		const double k = matches.size() / sum;
+		for (auto &w : wts) w *= k;
+	};
+	auto residuals = [&](const Mat3d &Rr, const Vec3 &tt, std::vector<double> &r, bool weighted = true) {
 		r.clear();
 		// tilt prior: the controller IMU knows which way is up (to a couple of degrees); keep the
 		// solution from tipping into a wrong pose that happens to fit the visible LEDs
@@ -314,19 +400,22 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 				r.push_back((W.m[5] - t->up_ctrl_[side].z) * w);
 			}
 		} prior{r, Rr, this, side};
-		for (auto &mt : matches) {
+		for (size_t i = 0; i < matches.size(); i++) {
+			const Match &mt = matches[i];
 			const Blob &b = blobs_[mt.blob];
 			const Cam &c = cams_[b.cam];
 			Vec3 Xi = Add(Mv(Rr, m.p[mt.led]), tt);
 			Vec3 Xc = Mv(T(c.R_ic), Sub(Xi, c.t_ic));
 			double z = std::max(Xc.z, 1e-3);
-			r.push_back((Xc.x / z - b.ray.x / b.ray.z) * c.fx);
-			r.push_back((Xc.y / z - b.ray.y / b.ray.z) * c.fy);
+			const double sw = weighted && i < wts.size() ? std::sqrt(wts[i]) : 1.0;
+			r.push_back((Xc.x / z - b.ray.x / b.ray.z) * c.fx * sw);
+			r.push_back((Xc.y / z - b.ray.y / b.ray.z) * c.fy * sw);
 		}
 	};
 	for (int pass = 0; pass < 2; pass++) {
 		associate(pass == 0 ? tol0_px : 4.0);
 		if (matches.size() < 4) return false;
+		weigh();
 		std::vector<double> r0, r1;
 		for (int it = 0; it < 8; it++) {
 			residuals(R, t, r0);
@@ -360,7 +449,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 	// drop the worst match while it is clearly off (a stray dot or the other controller), re-solve
 	std::vector<double> r;
 	for (int drop = 0; drop < 4; drop++) {
-		residuals(R, t, r);
+		residuals(R, t, r, false);
 		size_t worst = 0;
 		double wv = 0;
 		for (size_t i = 0; i < matches.size(); i++) {
@@ -369,6 +458,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 		}
 		if (wv < 2.0 || matches.size() <= 4) break;
 		matches.erase(matches.begin() + (long)worst);
+		weigh();
 		std::vector<double> r0, r1;
 		for (int it = 0; it < 6; it++) {
 			residuals(R, t, r0);
@@ -398,7 +488,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 			t = Add(t, {dx[3], dx[4], dx[5]});
 		}
 	}
-	residuals(R, t, r);
+	residuals(R, t, r, false); // error and self-calibration: plain pixels
 	double ss = 0;
 	for (size_t i = 0; i < 2 * matches.size() && i < r.size(); i++) ss += r[i] * r[i]; // LEDs only
 	double rms = std::sqrt(ss / std::max<size_t>(1, matches.size()));
@@ -454,6 +544,8 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 	out.leds = (int)matches.size();
 	out.rms_px = rms;
 	out.cams = ncams;
+	out.cam_mask = 0;
+	for (int q = 0; q < ncams; q++) out.cam_mask |= 1 << cams_used[q];
 	return true;
 }
 
@@ -491,7 +583,7 @@ bool ConstellationTracker::Acquire(int side, const std::vector<int> &cl, const M
 						Vec3 d = Sub(Pc[cand[ia]], Pc[cand[ib]]);
 						double b1 = Dot(ri, d), b2 = -Dot(rj, d);
 						double l0 = (a22 * b1 - a12 * b2) / det, l1 = (a11 * b2 - a12 * b1) / det;
-						if (l0 < 0.15 || l0 > 1.5) continue;
+						if (l0 < 0.06 || l0 > 1.5) continue; // (6 cm: a controller held right next to a camera)
 						Vec3 res = Sub(Sub(Scale(ri, l0), Scale(rj, l1)), d);
 						if (Norm(res) > 0.003) continue;
 						Vec3 t = Sub(Scale(ri, l0), Pc[cand[ia]]);
@@ -578,6 +670,14 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 		if (hint_R && hint_R[s] && !strong(p) && angle(p.R_head, *hint_R[s]) > 0.5) return false; // 30 deg
 		return true;
 	};
+	// A fit that matches the filter's prediction (position within 6 cm, rotation within 15 deg): at the
+	// edge of a camera's view, or handing over between cameras, often only 4 LEDs are visible; such
+	// a fit is trusted when it says the same as the filter (it can't be a mirror-image solution
+	// then), which closes the short dropouts at camera handovers.
+	auto agrees = [&](int s, const ConstellationPose &p) {
+		return hint && hint[s] && hint_R && hint_R[s] && Norm(Sub(p.t_head, *hint[s])) < 0.06 &&
+		       angle(p.R_head, *hint_R[s]) < 0.26;
+	};
 	// 1) keep tracking controllers we already have: rotation from the controller IMU,
 	//    position from the last position + velocity, both moved into the current head frame
 	for (int s = 0; s < 2; s++) {
@@ -607,9 +707,9 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 				std::vector<char> trial = used;
 				bool k = Refine(s, g, r, trial, 10.0);
 				// fast motion: a wider search window, if it then finds plenty of LEDs
-				if (!k) { trial = used; k = Refine(s, g, r, trial, 25.0) && r.leds >= 5; }
+				if (!k) { trial = used; k = Refine(s, g, r, trial, 25.0) && (r.leds >= 5 || agrees(s, r)); }
 				if (k && !imu_ok(s, r)) { rejected_tilt++; k = false; }
-				if (k && r.leds < 5 && r.rms_px > 1.5) k = false; // 4 loose LEDs: not trustworthy
+				if (k && r.leds < 5 && r.rms_px > (agrees(s, r) ? 2.0 : 1.5)) k = false; // 4 loose LEDs: not trustworthy
 				if (k) { used = trial; ok = true; }
 			}
 		if (verbose) Log("  trk s%d ok%d leds %d rms %.2f ang %.1f dt %.0fms -> %.3f %.3f %.3f", s, ok, r.leds, r.rms_px,
@@ -665,6 +765,7 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 				if (found.leds >= 5) convincing = true;
 				else if (found.leds >= 4 && have_pred_R[s] && angle(found.R_head, pred_R[s]) < 0.17) convincing = true;
 			}
+			if (!convincing && fit && found.leds >= 4 && found.rms_px < 1.2 && agrees(s, found)) convincing = true;
 			if (convincing) {
 				// must agree with the controller IMU tilt/heading if we know it
 				if (verbose) Log("  acq s%d leds %d rms %.2f ang %.1f", s, found.leds, found.rms_px, have_pred_R[s] ? angle(found.R_head, pred_R[s]) * 57.3 : -1.0);
@@ -712,6 +813,28 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 			}
 		}
 	}
+	// Camera-overlap counts (see vis in the header)
+	for (int s = 0; s < 2; s++) {
+		for (int ci = 0; ci < 5; ci++) vis[s][ci] = 0;
+		ConstellationPose ph;
+		const ConstellationPose *pp = result[s].valid ? &result[s] : nullptr;
+		if (!pp && hint && hint[s] && hint_R && hint_R[s]) { ph.R_head = *hint_R[s]; ph.t_head = *hint[s]; pp = &ph; }
+		if (!pp || models_[s].n == 0) continue;
+		for (size_t ci = 0; ci < cams_.size() && ci < 5; ci++) {
+			const Cam &c = cams_[ci];
+			Mat3d Rt = T(c.R_ic);
+			for (int l = 0; l < models_[s].n; l++) {
+				double x, y;
+				bool facing;
+				if (!ProjectLed(Rt, c.t_ic, pp->R_head, pp->t_head, models_[s].p[l], models_[s].nrm[l], x, y, facing) || !facing) continue;
+				for (auto &b : blobs_) {
+					if (b.cam != (int)ci || b.ray.z <= 0) continue;
+					if (std::hypot((b.ray.x / b.ray.z - x) * c.fx, (b.ray.y / b.ray.z - y) * c.fy) < 30) { vis[s][ci]++; break; }
+				}
+			}
+		}
+	}
+
 	// Few LEDs: a controller without a pose this frame, whose pose the filter predicts. Each facing
 	// LED's predicted spot takes the nearest unused dot if it is clearly the nearest; with 2 or more
 	// such dots the filter gets them one by one (it rejects any that disagree with its prediction).

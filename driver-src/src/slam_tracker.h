@@ -42,6 +42,7 @@ public:
 	SlamPose Poll();
 
 	std::atomic<uint64_t> imu_pushed{0}, frames_pushed{0}, poses_out{0}, frames_dropped{0}, imu_dropped{0};
+	std::atomic<uint64_t> frames_out_of_order{0}; // frames refused: not newer than the last one
 
 private:
 	void Log(const char *fmt, ...);

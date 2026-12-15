@@ -30,3 +30,5 @@ driver/deoculus/slam/*.orig*
 driver/deoculus/dump_frames
 driver/deoculus/record_*
 __pycache__/
+driver/deoculus/slam/camera_corrections.json*
+driver/deoculus/controllers/*.before-crop-fix

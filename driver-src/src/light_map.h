@@ -12,7 +12,8 @@
 //   3. From then on each sighting says where the head must be for the light to lie on its ray;
 //      the gap is the drift. One light corrects across its line of sight only; lights in other
 //      directions fill in the rest.
-// Phase 1: measure and log only (the correction is not applied).
+// The driver applies Drift() to the head position (gradually, see OnControllerFrame), feeding this
+// class the head position without that correction, so it always measures the total drift.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,9 @@ public:
 
 	// drift estimate (world, m): add to the head position to put the confirmed lights back on their rays
 	Vec3 Drift() const { return drift_; }
+	// how well the confirmed lights' recent sightings fit (mm, recent average) and when one was seen
+	double RecentResidualMm() const { return res_avg_ * 1000; }
+	int64_t LastSightingUs() const { return last_sighting_us_; }
 	int Confirmed() const
 	{
 		int n = 0;
@@ -130,15 +134,24 @@ public:
 		// 3. drift from confirmed lights: least squares over this frame's sightings for the change in
 		// the correction. Each ray only says something across its own direction (I - d d^T); a small
 		// prior keeps the rest where it is.
+		// Guards (a runaway in testing: once the estimate drifted, other dots - controller LEDs -
+		// got matched to the light and pulled it further, to metres): a light counts only when two
+		// cameras see it in the same frame and agree, each sighting may ask for at most 3 cm more
+		// than the current estimate, and the estimate moves at most 1 mm per frame, 30 cm in all.
+		int cams_seeing[64] = {0};
+		for (auto &r : rays)
+			if (r.light >= 0 && r.light < 64 && lights_[r.light].confirmed) cams_seeing[r.light] |= 1 << r.cam;
+		auto two_cams = [&](int li) { int m = li < 64 ? cams_seeing[li] : 0; return m && (m & (m - 1)); };
 		double A[9] = {0}, bv[3] = {0};
 		int used = 0;
 		for (auto &r : rays) {
-			if (r.light < 0 || !lights_[r.light].confirmed) continue;
+			if (r.light < 0 || !lights_[r.light].confirmed || !two_cams(r.light)) continue;
 			Light &l = lights_[r.light];
-			l.last_us = frame_us;
-			l.sightings++;
 			Vec3 w = Sub_(l.p, r.o);
 			Vec3 e = Sub_(w, Scale_(r.d, Dot_(w, r.d))); // light's offset from the ray, across it
+			if (Norm_(e) > 0.03) { gated_++; continue; } // a wrong match, not drift
+			l.last_us = frame_us;
+			l.sightings++;
 			const double dd[3] = {r.d.x, r.d.y, r.d.z}, ee[3] = {e.x, e.y, e.z};
 			for (int i = 0; i < 3; i++) {
 				for (int j = 0; j < 3; j++) A[i * 3 + j] += (i == j ? 1.0 : 0.0) - dd[i] * dd[j];
@@ -146,6 +159,8 @@ public:
 			}
 			used++;
 			res_sum2_ += Dot_(e, e); // residual with the current correction, for the log
+			res_avg_ += 0.05 * (Norm_(e) - res_avg_);
+			last_sighting_us_ = frame_us;
 			res_n_++;
 		}
 		if (used > 0) {
@@ -154,7 +169,12 @@ public:
 			double x[3];
 			if (Solve3(A, bv, x)) {
 				const double k = 0.2; // gentle: about 5 frames to follow a change
-				drift_ = Add_(drift_, Scale_(Vec3{x[0], x[1], x[2]}, k));
+				Vec3 step = Scale_(Vec3{x[0], x[1], x[2]}, k);
+				const double sn = Norm_(step);
+				if (sn > 0.001) step = Scale_(step, 0.001 / sn);
+				drift_ = Add_(drift_, step);
+				const double dn = Norm_(drift_);
+				if (dn > 0.30) drift_ = Scale_(drift_, 0.30 / dn);
 				drift_frames_++;
 			}
 		}
@@ -179,10 +199,11 @@ public:
 			char buf[400];
 			std::snprintf(buf, sizeof(buf),
 			              "[deoculus lights] %d dots/frame, %d confirmed%s, %d candidate(s); drift estimate "
-			              "(%.1f, %.1f, %.1f) cm from %d frames, residual %.1f mm",
+			              "(%.1f, %.1f, %.1f) cm from %d frames, residual %.1f mm, ignored %d sightings",
 			              frames_ ? (int)(obs_total_ / frames_) : 0, conf, seen.c_str(), cand, drift_.x * 100,
 			              drift_.y * 100, drift_.z * 100, drift_frames_,
-			              res_n_ ? std::sqrt(res_sum2_ / res_n_) * 1000 : 0.0);
+			              res_n_ ? std::sqrt(res_sum2_ / res_n_) * 1000 : 0.0, gated_);
+			gated_ = 0;
 			log_(buf);
 			frames_ = obs_total_ = 0;
 			drift_frames_ = 0;
@@ -253,4 +274,7 @@ private:
 	int drift_frames_ = 0;
 	double res_sum2_ = 0;
 	int res_n_ = 0;
+	double res_avg_ = 0.02;
+	int gated_ = 0;
+	int64_t last_sighting_us_ = 0;
 };

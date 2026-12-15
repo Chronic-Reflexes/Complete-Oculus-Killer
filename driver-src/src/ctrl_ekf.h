@@ -101,6 +101,9 @@ struct Params {
 	double relock_m = 0.25;      // a fix further than this from the estimate restarts the filter (if repeated)
 	double dot_sigma = 0.004;    // single LED dot: direction noise (rad), times its distance
 	double dot_gate = 16.0;      // a dot further than this (Mahalanobis, 2 dof) from its LED's prediction is skipped
+	double mono_depth_k = 0.02;  // one-camera fix: distance noise = k * range^2 (m; 5 mm at 0.5 m, 2 cm at 1 m).
+	                             // Measured: 2.7 mm (68%) at 0.5 m once the controller-frame crop was right;
+	                             // the large one-camera distance errors before were that crop bug.
 };
 
 struct State {
@@ -137,8 +140,12 @@ public:
 
 	// Camera fix of the LED-model origin (world position + orientation) exposed at host time t.
 	// leds/cams describe the fit. Returns the position mismatch before the update (m), or -1.
-	double Fix(int64_t t, const V3 &p_origin, const M3 &R_meas, int leds, int cams)
+	// los (optional): camera-to-controller vector (world, m) for a fix seen by one camera only -
+	// its distance along that line is much less certain than its direction.
+	double Fix(int64_t t, const V3 &p_origin, const M3 &R_meas, int leds, int cams, const V3 *los = nullptr)
 	{
+		los_ok_ = los != nullptr;
+		if (los) los_ = *los;
 		if (!ok_) { Init(t, p_origin, R_meas); return -1; }
 		// rewind to the last state at or before t
 		size_t k = snaps_.size();
@@ -334,6 +341,8 @@ private:
 		s.t = t;
 	}
 
+	bool los_ok_ = false;
+	V3 los_;
 	double ApplyFix(State &s, const V3 &pm, const M3 &Rm, int leds, int cams)
 	{
 		V3 origin = sub(s.p, mv(s.R, imu_pos));
@@ -377,6 +386,15 @@ private:
 		// noise: weaker fits count less
 		double sp = prm.pos_sigma * (1 + 0.4 * (8 - (leds < 8 ? leds : 8))) * (cams == 1 ? 1.5 : 1.0);
 		double sr = prm.rot_sigma * (leds < 6 ? 1.5 : 1.0);
+		// one camera: distance comes only from how spread out the visible LEDs look - a few cm off at
+		// arm's length (grows with distance squared), while the direction stays sub-mm. Without
+		// this the distance noise showed up as jumps when tracking passed between cameras.
+		double sd2 = 0;
+		if (cams == 1 && los_ok_) {
+			const double range = nrm(los_);
+			const double sdepth = prm.mono_depth_k * range * range;
+			sd2 = sdepth > sp ? sdepth * sdepth - sp * sp : 0;
+		}
 		// S = H P H^T + Rn (6x6)
 		static thread_local double PHt[15 * 6];
 		for (int i = 0; i < 15; i++)
@@ -391,6 +409,11 @@ private:
 				double sum = 0;
 				for (int k = 0; k < 15; k++) sum += H[i * 15 + k] * PHt[k * 6 + j];
 				S[i * 6 + j] = sum + (i == j ? (i < 3 ? sp * sp : sr * sr) : 0);
+				if (i < 3 && j < 3 && sd2 > 0) {
+					const double rn = nrm(los_);
+					const double l[3] = {los_.x / rn, los_.y / rn, los_.z / rn};
+					S[i * 6 + j] += sd2 * l[i] * l[j];
+				}
 			}
 		double Si[36];
 		if (!Inv6(S, Si)) return e;

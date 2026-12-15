@@ -12,6 +12,9 @@
 #include "constellation.h"
 #include "light_map.h"
 #include <array>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <vector>
 #include <algorithm>
 
@@ -84,12 +87,13 @@ static bool ReadFile(const std::string &path, std::string &out)
 bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out);
 int64_t TouchTimeOffsetUs(void *touch);
 void TouchImu(void *touch, int64_t host_us, const double a[3], const double g[3]);
-void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams);
+void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr);
 // filter-predicted pose (LED-model origin + world <- model rotation); false without a recent fix
 bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]);
 // a few LED dots (world rays + LED positions in the model) for the filter; returns dots used
 int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots);
-std::atomic<bool> g_controller_dots{true}; // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
+std::atomic<bool> g_controller_dots{true};
+std::atomic<bool> g_light_correction{true}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 
@@ -247,7 +251,7 @@ public:
 		std::string dir = DriverRoot() + "\\controllers";
 		FILE *rf = std::fopen((dir + "\\rec_fixes.csv").c_str(), "w");
 		if (!rf) return;
-		std::fprintf(rf, "side,host_us,leds,cams,rms_px,px,py,pz,r00,r01,r02,r10,r11,r12,r20,r21,r22\n");
+		std::fprintf(rf, "side,host_us,leds,cams,rms_px,px,py,pz,r00,r01,r02,r10,r11,r12,r20,r21,r22,cam_mask,hx,hy,hz,h00,h01,h02,h10,h11,h12,h20,h21,h22\n");
 		ctrls_->SetRecording(dir + "\\rec_imu.csv");
 		{
 			std::lock_guard<std::mutex> rl(rec_mutex_);
@@ -317,6 +321,7 @@ public:
 				}
 			}
 		leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint, hint_R);
+		PublishStatus();
 		// frames with only 2-4 LEDs of a controller: its dots go to the filter one by one
 		for (int sd = 0; sd < 2; sd++) {
 			if (leds_->dots[sd].size() < 2) continue;
@@ -327,7 +332,29 @@ public:
 				dw.push_back({Add3(p_imu, MatVec(R_wh, d.o)), MatVec(R_wh, d.d), leds_->LedPos(sd, d.led)});
 			TouchDots(tp, frame_host_us, dw);
 		}
-		if (lights_) lights_->Update(frame_us, p_imu, R_wh, leds_->lights); // measure only, for now
+		if (lights_) {
+			// The light map gets the head position without its own correction (so it measures the
+			// total drift, and can't chase itself); the correction then moves toward its estimate at
+			// most 2 cm/s - Basalt drifts 1-2 cm per minute, so this never shows as a jump.
+			Vec3 lc;
+			{
+				std::lock_guard<std::mutex> lk(lc_mutex_);
+				lc = lc_applied_;
+			}
+			lights_->Update(frame_us, {p_imu.x - lc.x, p_imu.y - lc.y, p_imu.z - lc.z}, R_wh, leds_->lights);
+			Vec3 target{0, 0, 0};
+			const Vec3 d = lights_->Drift();
+			const double dn = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+			const bool trusted = lights_->Confirmed() > 0 && lights_->RecentResidualMm() < 15 && dn < 0.20;
+			if (g_light_correction.load()) target = trusted ? d : lc; // not trusted right now: hold
+			const double dt = lc_last_us_ ? std::min(0.1, std::max(0.0, (frame_us - lc_last_us_) * 1e-6)) : 0;
+			lc_last_us_ = frame_us;
+			Vec3 step{target.x - lc.x, target.y - lc.y, target.z - lc.z};
+			const double sl = std::sqrt(step.x * step.x + step.y * step.y + step.z * step.z), lim = 0.02 * dt;
+			if (sl > lim && sl > 0) step = {step.x * lim / sl, step.y * lim / sl, step.z * lim / sl};
+			std::lock_guard<std::mutex> lk(lc_mutex_);
+			lc_applied_ = {lc.x + step.x, lc.y + step.y, lc.z + step.z};
+		}
 		auto host_now = std::chrono::steady_clock::now();
 		std::lock_guard<std::mutex> lk(opt_mutex_);
 		for (int sd = 0; sd < 2; sd++) {
@@ -337,14 +364,19 @@ public:
 			Vec3 pw = Add3(p_imu, MatVec(R_wh, cp.t_head));
 			if (void *tp = touch_ptr_[sd].load()) {
 				Mat3d Rw = MatMul3(R_wh, cp.R_head);
-				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, cp.cams);
+				// one camera: tell the filter the line of sight (from the headset, close enough to the
+				// camera), along which this fix's distance is loose
+				Vec3 los{pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z};
+				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, cp.cams, cp.cams == 1 ? &los : nullptr);
 			}
 			if (rec_fix_) {
 				std::lock_guard<std::mutex> rl(rec_mutex_);
 				Mat3d Rw = MatMul3(R_wh, cp.R_head);
-				if (rec_fix_) std::fprintf(rec_fix_.load(), "%d,%lld,%d,%d,%.3f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", sd,
+				// + which cameras, and the headset IMU pose at the frame (to put errors in camera frames)
+				if (rec_fix_) std::fprintf(rec_fix_.load(), "%d,%lld,%d,%d,%.3f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", sd,
 				             (long long)frame_host_us, cp.leds, cp.cams, cp.rms_px, pw.x, pw.y, pw.z, Rw.m[0], Rw.m[1], Rw.m[2],
-				             Rw.m[3], Rw.m[4], Rw.m[5], Rw.m[6], Rw.m[7], Rw.m[8]);
+				             Rw.m[3], Rw.m[4], Rw.m[5], Rw.m[6], Rw.m[7], Rw.m[8], cp.cam_mask, p_imu.x, p_imu.y, p_imu.z,
+				             R_wh.m[0], R_wh.m[1], R_wh.m[2], R_wh.m[3], R_wh.m[4], R_wh.m[5], R_wh.m[6], R_wh.m[7], R_wh.m[8]);
 			}
 			double dt = o.valid ? (frame_us - o.frame_us) * 1e-6 : 0;
 			double jump = o.valid ? std::sqrt((pw.x - o.p.x) * (pw.x - o.p.x) + (pw.y - o.p.y) * (pw.y - o.p.y) + (pw.z - o.p.z) * (pw.z - o.p.z)) : 0;
@@ -410,6 +442,58 @@ public:
 		return o;
 	}
 
+	// Background writer for frame dumps
+	struct DumpJob { std::string path, meta_path, meta; int w = 0, h = 0; std::vector<uint8_t> img; };
+	std::mutex dump_mutex_;
+	std::condition_variable dump_cv_;
+	std::deque<DumpJob> dump_q_;
+	std::thread dump_thread_;
+	bool dump_quit_ = false;
+	int dump_dropped_ = 0;
+	void QueueDump(DumpJob &&job)
+	{
+		std::lock_guard<std::mutex> l(dump_mutex_);
+		if (!dump_thread_.joinable()) dump_thread_ = std::thread([this] { DumpWriter(); });
+		if (dump_q_.size() >= 120) { // ~330 MB waiting: the disk can't keep up, skip this one
+			if (dump_dropped_++ % 30 == 0) Log("[deoculus cam] frame dump: disk too slow, skipping frames (%d so far)", dump_dropped_);
+			return;
+		}
+		dump_q_.push_back(std::move(job));
+		dump_cv_.notify_one();
+	}
+	void DumpWriter()
+	{
+		for (;;) {
+			DumpJob j;
+			{
+				std::unique_lock<std::mutex> l(dump_mutex_);
+				dump_cv_.wait(l, [this] { return dump_quit_ || !dump_q_.empty(); });
+				if (dump_q_.empty()) return; // quitting
+				j = std::move(dump_q_.front());
+				dump_q_.pop_front();
+			}
+			if (FILE *f = std::fopen(j.path.c_str(), "wb")) {
+				std::fprintf(f, "P5\n%d %d\n255\n", j.w, j.h);
+				std::fwrite(j.img.data(), 1, j.img.size(), f);
+				std::fclose(f);
+			}
+			if (!j.meta.empty())
+				if (FILE *mf = std::fopen(j.meta_path.c_str(), "a")) {
+					std::fputs(j.meta.c_str(), mf);
+					std::fclose(mf);
+				}
+		}
+	}
+	static void Appendf(std::string &out, const char *fmt, ...)
+	{
+		char buf[512];
+		va_list ap;
+		va_start(ap, fmt);
+		int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+		va_end(ap);
+		if (n > 0) out.append(buf, (size_t)std::min(n, (int)sizeof(buf) - 1));
+	}
+
 	// Saves the next frames as binary PGM + a metadata line, when <driver>\dump_frames exists.
 	void DumpFrame(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride, bool ctrl)
 	{
@@ -434,18 +518,22 @@ public:
 		if (dump_ctrl_only_ && !ctrl) return;
 		char name[64];
 		std::snprintf(name, sizeof(name), "\\%s_%05u.pgm", ctrl ? "ctrl" : "slam", (unsigned)m.frame_ctr);
-		FILE *f = std::fopen((dump_dir_ + name).c_str(), "wb");
-		if (f) {
-			std::fprintf(f, "P5\n%d %d\n255\n", w, h);
-			for (int y = 0; y < h; y++) std::fwrite(img + (size_t)y * stride, 1, (size_t)w, f);
-			std::fclose(f);
-		}
-		FILE *mf = std::fopen((dump_dir_ + "\\frames.txt").c_str(), "a");
-		if (mf) {
+		// The camera thread only copies the frame; a writer thread puts it on disk. Writing ~2.7 MB
+		// per frame here stalled the camera stream (the camera watchdog then restarted it, and head
+		// tracking stopped).
+		DumpJob job;
+		job.path = dump_dir_ + name;
+		job.meta_path = dump_dir_ + "\\frames.txt";
+		job.w = w;
+		job.h = h;
+		job.img.resize((size_t)w * h);
+		for (int y = 0; y < h; y++) std::memcpy(&job.img[(size_t)y * w], img + (size_t)y * stride, (size_t)w);
+		std::string &mf = job.meta;
+		{
 			HeadState st = dev_ ? dev_->GetState() : HeadState{};
 			Quat qf;
 			if (dev_ && dev_->OrientationAt((int64_t)m.frame_ts + cam_epoch_offset_us_, &qf)) st.orientation = qf; // at the frame time
-			std::fprintf(mf, "%s ctr %u ts_us %llu type 0x%02x exp %u %u %u %u %u gain %u %u %u %u %u head_q %.6f %.6f %.6f %.6f",
+			Appendf(mf, "%s ctr %u ts_us %llu type 0x%02x exp %u %u %u %u %u gain %u %u %u %u %u head_q %.6f %.6f %.6f %.6f",
 			             name + 1, (unsigned)m.frame_ctr, (unsigned long long)m.frame_ts, m.frame_type, m.slam_exposure[0],
 			             m.slam_exposure[1], m.slam_exposure[2], m.slam_exposure[3], m.slam_exposure[4], m.slam_gain[0],
 			             m.slam_gain[1], m.slam_gain[2], m.slam_gain[3], m.slam_gain[4], st.orientation.w,
@@ -460,13 +548,13 @@ public:
 						int64_t fh = now_h - (dev_->LastImuDeviceUs() - ((int64_t)m.frame_ts + cam_epoch_offset_us_));
 						ctrls_->OrientationAt(s, fh, &cs.orientation);
 					}
-					std::fprintf(mf, " ctrl%d %d q %.6f %.6f %.6f %.6f", s, cs.online ? 1 : 0, cs.orientation.w,
+					Appendf(mf, " ctrl%d %d q %.6f %.6f %.6f %.6f", s, cs.online ? 1 : 0, cs.orientation.w,
 					             cs.orientation.x, cs.orientation.y, cs.orientation.z);
 				}
-			std::fprintf(mf, "\n");
-			std::fclose(mf);
+			Appendf(mf, "\n");
 		}
-		if (--dump_left_ == 0) Log("[deoculus cam] frame dump done");
+		QueueDump(std::move(job));
+		if (--dump_left_ == 0) Log("[deoculus cam] frame dump done (written in the background)");
 	}
 
 	// Auto-exposure for the head-tracking frames: aim each camera's median brightness at ~110
@@ -542,6 +630,36 @@ public:
 	// u32 version, u32 seq (odd while writing), u32 width, u32 height, u32 count, u64 heartbeat
 	// (viewer, GetTickCount64 ms), u32 mode (viewer: 0 head-tracking frames, 1 controller frames),
 	// u32 frame type, u32 exposure, u32 gain; images from byte 64, front-left then front-right.
+	// Camera-overlap status for the tuner's panel: shared memory "deoculus_status". Layout: u32 magic
+	// 'DOST', u32 seq (odd while writing), then per controller (left, right) 8 x i32: tracked,
+	// cameras used (bit = calibration index), LEDs used, LEDs seen per camera (front-left,
+	// front-right, side-left, side-right, top).
+	HANDLE st_map_ = nullptr;
+	uint8_t *st_mem_ = nullptr;
+	bool st_tried_ = false;
+	void PublishStatus()
+	{
+		if (!st_mem_) {
+			if (st_tried_ || !leds_) return;
+			st_tried_ = true;
+			st_map_ = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 256, "deoculus_status");
+			if (!st_map_) return;
+			st_mem_ = (uint8_t *)MapViewOfFile(st_map_, FILE_MAP_ALL_ACCESS, 0, 0, 256);
+			if (!st_mem_) { CloseHandle(st_map_); st_map_ = nullptr; return; }
+			const uint32_t magic = 0x54534F44u;
+			std::memcpy(st_mem_, &magic, 4);
+		}
+		volatile LONG *seq = (volatile LONG *)(st_mem_ + 4);
+		InterlockedIncrement(seq);
+		for (int sd = 0; sd < 2; sd++) {
+			ConstellationPose cp = leds_->Get(sd);
+			int32_t v[8] = {cp.valid ? 1 : 0, cp.valid ? cp.cam_mask : 0, cp.valid ? cp.leds : 0,
+			                leds_->vis[sd][0], leds_->vis[sd][1], leds_->vis[sd][2], leds_->vis[sd][3], leds_->vis[sd][4]};
+			std::memcpy(st_mem_ + 8 + sd * 32, v, sizeof(v));
+		}
+		InterlockedIncrement(seq);
+	}
+
 	static constexpr size_t kPtHdr = 64, kPtImg = 640 * 480, kPtSize = kPtHdr + 2 * kPtImg;
 	HANDLE pt_map_ = nullptr;
 	uint8_t *pt_mem_ = nullptr;
@@ -602,9 +720,9 @@ public:
 		// side-right, top, or (3) top
 		static const int kCamIds5[5] = {3, 2, 1, 4, 0}, kCamIds3[3] = {3, 2, 0};
 		SlamTracker *slam = slam_cur_.load();
-		if (!slam) return;
+		if (!slam) { slam_skip_[0]++; return; }
 		int64_t imu_us = dev_->LastImuDeviceUs();
-		if (imu_us == 0) return; // no IMU yet
+		if (imu_us == 0) { slam_skip_[1]++; return; } // no IMU yet
 		// The camera and IMU timestamps are extended to 64 bits separately; keep them in one epoch.
 		int64_t frame_us = (int64_t)m.frame_ts + cam_epoch_offset_us_;
 		int64_t d = frame_us - imu_us;
@@ -619,7 +737,7 @@ public:
 		for (uint32_t i = 0; i < n; i++) {
 			int id = n == 3 ? kCamIds3[i] : kCamIds5[i];
 			int x0 = RiftSCamera::ViewX(id), y0 = RiftSCamera::ViewY(m, id);
-			if (x0 + 640 > w || y0 + 480 > h) return;
+			if (x0 + 640 > w || y0 + 480 > h) { slam_skip_[2]++; return; }
 			for (int y = 0; y < 480; y++)
 				std::memcpy(&cam_buf_[i][(size_t)y * 640], img + (size_t)(y0 + y) * stride + x0, 640);
 			ptrs[i] = cam_buf_[i].data();
@@ -654,6 +772,16 @@ public:
 		slam_cur_ = nullptr;
 		if (slam_) slam_->Stop();
 		for (auto &old : slam_old_) old->Stop();
+		{
+			std::lock_guard<std::mutex> l(dump_mutex_);
+			dump_quit_ = true; // the writer finishes what's queued, then stops
+		}
+		dump_cv_.notify_all();
+		if (dump_thread_.joinable()) dump_thread_.join();
+		if (st_mem_) UnmapViewOfFile(st_mem_);
+		if (st_map_) CloseHandle(st_map_);
+		st_mem_ = nullptr;
+		st_map_ = nullptr;
 		if (pt_mem_) UnmapViewOfFile(pt_mem_);
 		if (pt_map_) CloseHandle(pt_map_);
 		pt_mem_ = nullptr;
@@ -815,9 +943,14 @@ public:
 			// (+ optional extra distance from the headset origin forward to the eyes, tunable)
 			Vec3 off = QRot(q, {-dev_->device_from_imu_t[0], -dev_->device_from_imu_t[1],
 			                    -dev_->device_from_imu_t[2] - eye_fwd});
-			p.vecPosition[0] = pn.x + off.x;
-			p.vecPosition[1] = pn.y + off.y;
-			p.vecPosition[2] = pn.z + off.z;
+			Vec3 lcp;
+			{
+				std::lock_guard<std::mutex> lk(lc_mutex_);
+				lcp = lc_applied_; // room-light drift correction (see OnControllerFrame)
+			}
+			p.vecPosition[0] = pn.x + off.x + lcp.x;
+			p.vecPosition[1] = pn.y + off.y + lcp.y;
+			p.vecPosition[2] = pn.z + off.z + lcp.z;
 			// velocity of the origin = IMU velocity + w x offset (world frame)
 			Vec3 ww = QRot(q, {st.angular_vel.x, st.angular_vel.y, st.angular_vel.z});
 			p.vecVelocity[0] = (vn.x + ww.y * off.z - ww.z * off.y) * vel_scale;
@@ -1077,14 +1210,36 @@ public:
 	{
 		auto now = std::chrono::steady_clock::now();
 		uint64_t frames = slam_->frames_pushed.load() + slam_->frames_dropped.load(), poses = slam_->poses_out.load();
+		// Case 1: frames reach Basalt but no poses come out for 2 s (Basalt stuck).
 		if (poses != wd_poses_ || frames == wd_frames_) {
 			wd_poses_ = poses; wd_frames_ = frames; wd_since_ = now;
-			return;
+		} else {
+			wd_frames_ = frames;
+			if (now - wd_since_ > std::chrono::seconds(2)) { RestartBasalt("camera tracking stuck (no poses for 2 s)"); return; }
 		}
-		wd_frames_ = frames;
-		if (now - wd_since_ < std::chrono::seconds(2) || now - wd_last_restart_ < std::chrono::seconds(10)) return;
+		// Case 2: head-tracking frames keep coming from the cameras, but none reach Basalt (pushed or
+		// dropped) for 2 s - they're skipped on the way. After a camera stream restart Basalt stopped
+		// getting anything and case 1 never saw it.
+		const uint64_t cam_slam = cam_ ? cam_->slam_frames.load() : 0;
+		// (the timer restarts only when frames reach Basalt; the camera count is compared with the one
+		// at that moment - this runs ~3 times per camera frame, so "no new camera frame since the
+		// last check" is normal and must not restart the timer)
+		if (frames != wd_frames2_) {
+			wd_frames2_ = frames; wd_cam_slam_ = cam_slam; wd_since2_ = now;
+		} else if (now - wd_since2_ > std::chrono::seconds(2) && cam_slam > wd_cam_slam_ + 20) {
+			char why[200];
+			std::snprintf(why, sizeof(why), "camera frames arrive but none reach Basalt for 2 s (skipped: no tracker %llu, no IMU %llu, bad crop %llu, out of order %llu)",
+			              (unsigned long long)slam_skip_[0].load(), (unsigned long long)slam_skip_[1].load(),
+			              (unsigned long long)slam_skip_[2].load(), (unsigned long long)slam_->frames_out_of_order.load());
+			RestartBasalt(why);
+		}
+	}
+	void RestartBasalt(const char *why)
+	{
+		auto now = std::chrono::steady_clock::now();
+		if (now - wd_last_restart_ < std::chrono::seconds(10)) return;
 		wd_last_restart_ = now;
-		Log("[deoculus slam] camera tracking stuck (no poses for 2 s) - restarting Basalt");
+		Log("[deoculus slam] %s - restarting Basalt", why);
 		slam_cur_ = nullptr;
 		std::this_thread::sleep_for(std::chrono::milliseconds(20)); // let in-flight pushes finish
 		auto fresh = std::make_unique<SlamTracker>([](const std::string &m) { Log("%s", m.c_str()); });
@@ -1100,6 +1255,7 @@ public:
 		yaw_init_ = false;   // re-lock heading to the new Basalt
 		realign_pos_ = true; // and continue from the current position
 		wd_poses_ = 0; wd_frames_ = 0; wd_since_ = now;
+		wd_frames2_ = 0; wd_since2_ = now;
 		slam_cur_ = slam_.get();
 	}
 
@@ -1240,6 +1396,16 @@ public:
 				    (unsigned long long)leds_->acquisitions, (unsigned long long)leds_->tracked,
 				    (unsigned long long)leds_->RejectedTilt(), (unsigned long long)leds_->RejectedJump(),
 				    a.valid ? "tracking" : "lost", a.leds, b.valid ? "tracking" : "lost", b.leds);
+				if (lights_) {
+					Vec3 lc;
+					{
+						std::lock_guard<std::mutex> lk(lc_mutex_);
+						lc = lc_applied_;
+					}
+					Log("[deoculus lights] head drift correction applied: %.1f %.1f %.1f cm (%s, %d light(s) confirmed, fit %.1f mm)",
+					    lc.x * 100, lc.y * 100, lc.z * 100, g_light_correction.load() ? "on" : "off", lights_->Confirmed(),
+					    lights_->RecentResidualMm());
+				}
 				Log("[deoculus leds] learned camera pointing corrections (px): front-left %.2f %.2f, front-right %.2f %.2f, side-left %.2f %.2f, side-right %.2f %.2f, top %.2f %.2f",
 				    leds_->cam_corr_[0][0] * 190, leds_->cam_corr_[0][1] * 190, leds_->cam_corr_[1][0] * 190, leds_->cam_corr_[1][1] * 190,
 				    leds_->cam_corr_[2][0] * 190, leds_->cam_corr_[2][1] * 190, leds_->cam_corr_[3][0] * 190, leds_->cam_corr_[3][1] * 190,
@@ -1381,6 +1547,10 @@ private:
 			JsonNumber(j, "controller_dots", cd);
 			if ((cd > 0.5) != g_controller_dots.load()) Log("[deoculus] controller frames with 2-4 LEDs: %s", cd > 0.5 ? "used" : "ignored");
 			g_controller_dots = cd > 0.5;
+			double lc = 1;
+			JsonNumber(j, "light_correction", lc);
+			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
+			g_light_correction = lc > 0.5;
 		}
 		if (gyg < 0.95 || gyg > 1.05) gyg = 1.016;
 		if (dev_) dev_->SetGyroGain(gyg);
@@ -1418,7 +1588,10 @@ public:
 private:
 	std::unique_ptr<RiftSControllers> ctrls_;
 	std::unique_ptr<ConstellationTracker> leds_;
-	std::unique_ptr<LightMap> lights_; // room lights as reference points (measuring only)
+	std::unique_ptr<LightMap> lights_; // room lights as reference points
+	std::mutex lc_mutex_;
+	Vec3 lc_applied_;      // head-drift correction from the room lights currently applied (world, m)
+	int64_t lc_last_us_ = 0;
 	double scale_cam_ = 0, scale_gyro_ = 0, scale_prev_cam_ = 0, scale_prev_gyro_ = 0;
 	int64_t scale_prev_t_ = 0;
 	bool scale_have_prev_ = false;
@@ -1434,6 +1607,9 @@ private:
 	std::atomic<SlamTracker *> slam_cur_{nullptr};
 	uint32_t slam_cams_ = 2;
 	uint64_t wd_poses_ = 0, wd_frames_ = 0;
+	uint64_t wd_frames2_ = 0, wd_cam_slam_ = 0;
+	std::chrono::steady_clock::time_point wd_since2_{};
+	std::atomic<uint64_t> slam_skip_[3] = {{0}, {0}, {0}}; // frames not given to Basalt: no tracker, no IMU yet, bad crop
 	std::chrono::steady_clock::time_point wd_since_{}, wd_last_restart_{};
 	bool realign_pos_ = false;
 	Vec3 last_head_pos_;
@@ -1644,7 +1820,7 @@ public:
 		std::lock_guard<std::mutex> lk(pub_mutex_);
 		return pub_;
 	}
-	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams)
+	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr)
 	{
 		std::lock_guard<std::mutex> lk(filt_mutex_);
 		if (!filt_imu_set_ && imu_pos_ok_) { filt_.imu_pos = {imu_pos_.x, imu_pos_.y, imu_pos_.z}; filt_imu_set_ = true; LoadOffsets(); }
@@ -1659,7 +1835,9 @@ public:
 			filt_.prm.rot_sigma = def.rot_sigma * sm;
 		}
 		double e = -1;
-		Blended([&] { e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams); });
+		ekf::V3 l3;
+		if (los) l3 = {los->x, los->y, los->z};
+		Blended([&] { e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr); });
 		if (e >= 0) {
 			std::lock_guard<std::mutex> lk(pub_mutex_);
 			fe_sum_ += e; fe_n_++; if (e > fe_max_) fe_max_ = e;
@@ -2187,7 +2365,7 @@ bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]) { re
 int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots) { return static_cast<RiftSTouch *>(touch)->FiltDots(host_us, dots); }
 int64_t TouchTimeOffsetUs(void *touch) { return static_cast<RiftSTouch *>(touch)->TimeOffsetUs(); }
 void TouchImu(void *touch, int64_t t, const double a[3], const double g[3]) { static_cast<RiftSTouch *>(touch)->FiltImu(t, a, g); }
-void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams); }
+void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los); }
 
 class Provider : public IServerTrackedDeviceProvider
 {

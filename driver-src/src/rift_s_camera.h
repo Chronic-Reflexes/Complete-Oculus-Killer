@@ -41,9 +41,14 @@ public:
 
 	// Where camera `cam_id` (firmware id 0..4) sits in the full frame for this exposure.
 	static int ViewX(int cam_id) { return cam_id * 640; }
+	// Controller-exposure frames: the image is always in rows 40-519 (measured on every camera over
+	// a day of captures). The exposure formula below gives row 8 for them, which shifted every LED
+	// 32 px (~10 degrees) and made the cameras disagree with each other by centimetres.
+	static constexpr int kCtrlViewY = 40;
 	static int ViewY(const RiftSFrameData &m, int cam_id)
 	{
-		int y = (m.slam_exposure[cam_id] + 275) / 38; // Monado: found by trial and error
+		if (m.frame_type == 0x06) return kCtrlViewY;
+		int y = (m.slam_exposure[cam_id] + 275) / 38; // Monado: found by trial and error (head-tracking frames: checked)
 		return y < 8 ? 8 : (y > 375 ? 375 : y);
 	}
 
