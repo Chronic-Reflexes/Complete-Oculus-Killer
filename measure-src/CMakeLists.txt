@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(ovr_measure C CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../ovr-sdk/LibOVR ${CMAKE_CURRENT_BINARY_DIR}/LibOVR)
+add_executable(ovr_measure main.cpp)
+target_link_libraries(ovr_measure PRIVATE LibOVR d3d11 dxgi)
+target_compile_definitions(ovr_measure PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+set_target_properties(ovr_measure PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../measure)

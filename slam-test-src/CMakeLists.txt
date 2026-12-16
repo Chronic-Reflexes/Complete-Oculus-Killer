@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(slam_test CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_executable(slam_test main.cpp ../driver-src/src/slam_tracker.cpp)
+target_include_directories(slam_test PRIVATE ../driver-src/include ../driver-src/src)
+target_compile_definitions(slam_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+set_target_properties(slam_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/out)
