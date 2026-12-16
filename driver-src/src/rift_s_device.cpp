@@ -495,6 +495,7 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 				double s2 = std::sin(ang / 2) / ang;
 				Quat dq{std::cos(ang / 2), pending_rot_.x * s2, pending_rot_.y * s2, pending_rot_.z * s2};
 				q_ = Normalize(Mul(dq, q_));
+				corr_total_ = Normalize(Mul(dq, corr_total_));
 			}
 			gyro_bias_.x += pending_bias_.x; gyro_bias_.y += pending_bias_.y; gyro_bias_.z += pending_bias_.z;
 			pending_rot_ = {}; pending_bias_ = {};
@@ -507,6 +508,8 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 			h.q = q_;
 			h.acc_w = {aw.x, aw.y - kGravity, aw.z};
 			h.gyro_yaw = gyro_yaw_;
+			h.corr = corr_total_;
+			h.w_w = Rotate(q_, {gm.x - gyro_bias_.x, gm.y - gyro_bias_.y, gm.z - gyro_bias_.z});
 			hist_n_++;
 		}
 		state_.orientation = q_;
@@ -569,8 +572,29 @@ bool RiftSDevice::GyroYawAt(int64_t t_us, double *yaw)
 
 void RiftSDevice::SlamCorrect(int64_t t_us, const Quat &target, double gain, double bias_gain)
 {
+	// our orientation at time t, plus the corrections applied since then: Basalt's poses arrive
+	// ~70 ms late, so 2-3 earlier corrections are already in q_ but not in the history entry for t.
+	// Comparing against the bare history entry counted the same error again with every pose
+	// (the effective gain was several times the intended one -> over-correction, then back).
 	Quat past;
-	if (!OrientationAt(t_us, &past)) return;
+	Vec3 w_w;
+	{
+		std::lock_guard<std::mutex> l(mutex_);
+		if (hist_n_ == 0) return;
+		size_t newest = hist_n_ - 1, count = hist_n_ < kHist ? hist_n_ : kHist;
+		bool found = false;
+		for (size_t k = 0; k < count; k++) {
+			const Hist &h = hist_[(newest - k) % kHist];
+			if (h.t_us <= t_us) {
+				if (k == 0 && t_us - h.t_us > 5000) return;
+				past = Normalize(Mul(Mul(corr_total_, Conj(h.corr)), h.q));
+				w_w = h.w_w;
+				found = true;
+				break;
+			}
+		}
+		if (!found) return;
+	}
 	Quat err = Normalize(Mul(target, Conj(past))); // world-frame error at time t
 	if (err.w < 0) err = {-err.w, -err.x, -err.y, -err.z};
 	double vlen = std::sqrt(err.x * err.x + err.y * err.y + err.z * err.z);
@@ -578,6 +602,17 @@ void RiftSDevice::SlamCorrect(int64_t t_us, const Quat &target, double gain, dou
 	if (vlen < 1e-12) return;
 	Vec3 rv{err.x / vlen * ang, err.y / vlen * ang, err.z / vlen * ang};
 	std::lock_guard<std::mutex> l(mutex_);
+	// timing check: if the camera pose really belongs to t + d, then while turning err ~ w * d
+	{
+		double wl = Len(w_w);
+		if (wl > 0.7 && ang < 0.2) { // turning faster than ~40 deg/s
+			tim_num_ += rv.x * w_w.x + rv.y * w_w.y + rv.z * w_w.z;
+			tim_den_ += wl * wl;
+			tim_err_ += ang;
+			tim_n_++;
+		}
+	}
+	if (!slam_orient_.load()) return;
 	// big error (first fix, or SLAM re-initialised): snap instead of easing in
 	double g = ang > 0.35 ? 1.0 : gain;
 	pending_rot_ = {pending_rot_.x + rv.x * g, pending_rot_.y + rv.y * g, pending_rot_.z + rv.z * g};
@@ -588,6 +623,37 @@ void RiftSDevice::SlamCorrect(int64_t t_us, const Quat &target, double gain, dou
 		                 pending_bias_.z - bias_gain * rb.z};
 	}
 	pending_ = true;
+}
+
+size_t RiftSDevice::HistAfter(int64_t after_us, ImuStep *out, size_t max)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	if (hist_n_ == 0 || max == 0) return 0;
+	const size_t newest = hist_n_ - 1, count = hist_n_ < kHist ? hist_n_ : kHist;
+	// how many of the newest samples are after after_us
+	size_t k = 0;
+	while (k < count && hist_[(newest - k) % kHist].t_us > after_us) k++;
+	// k samples qualify: indices newest-k+1 .. newest; take the oldest `max` of them
+	size_t n = k < max ? k : max, o = 0;
+	for (size_t i = 0; i < n; i++) {
+		const Hist &h = hist_[(newest - (k - 1) + i) % kHist];
+		out[o++] = {h.t_us, h.q, h.acc_w};
+	}
+	return o;
+}
+
+bool RiftSDevice::TakeTimingCheck(double *ms, double *turn_err_deg, int *n)
+{
+	std::lock_guard<std::mutex> l(mutex_);
+	*n = tim_n_;
+	bool ok = tim_n_ > 0 && tim_den_ > 0;
+	if (ok) {
+		*ms = 1000.0 * tim_num_ / tim_den_;
+		*turn_err_deg = tim_err_ / tim_n_ * 57.29578;
+	}
+	tim_num_ = tim_den_ = tim_err_ = 0;
+	tim_n_ = 0;
+	return ok;
 }
 
 int64_t RiftSDevice::PredictFrom(int64_t t0_us, Vec3 p0, Vec3 v0, Vec3 *p, Vec3 *v)

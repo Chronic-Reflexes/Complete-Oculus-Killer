@@ -61,6 +61,15 @@ public:
 	void SetGravityGain(double g) { gravity_gain_ = g; }
 	// Scale applied to every gyro reading (1 = factory calibration). Live-tunable.
 	void SetGyroGain(double g) { gyro_gain_ = g; }
+	// Let camera tracking correct the head rotation (true = normal). Live-tunable for A/B tests.
+	void SetSlamOrientation(bool on) { slam_orient_ = on; }
+	// Camera-vs-IMU timing measured from SlamCorrect while turning: how far (ms) the camera
+	// orientations sit ahead of (+) or behind (-) their timestamps; resets the sums.
+	bool TakeTimingCheck(double *ms, double *turn_err_deg, int *n);
+	// IMU history for the head position filter: samples newer than after_us, oldest first
+	// (at most max). acc_w = gravity-free world acceleration, q = orientation at that sample.
+	struct ImuStep { int64_t t_us; Quat q; Vec3 acc_w; };
+	size_t HistAfter(int64_t after_us, ImuStep *out, size_t max);
 	// head-tracking (SLAM) frame exposure / gain per camera (firmware camera id 0..4); sent to the
 	// headset with the next camera report (at most ~10 per second)
 	void SetSlamExposure(int cam, uint16_t exposure, uint8_t gain)
@@ -126,7 +135,13 @@ private:
 	FILE *rec_ = nullptr;
 	uint64_t rec_lines_ = 0;
 	// history for SLAM: orientation + gravity-free world acceleration per sample
-	struct Hist { int64_t t_us; Quat q; Vec3 acc_w; double gyro_yaw; };
+	// corr = all camera corrections applied up to then (so a later look-up can add the ones since);
+	// w_w = world-frame angular velocity (for the camera timing check)
+	struct Hist { int64_t t_us; Quat q; Vec3 acc_w; double gyro_yaw; Quat corr; Vec3 w_w; };
+	Quat corr_total_{1, 0, 0, 0};
+	double tim_num_ = 0, tim_den_ = 0, tim_err_ = 0;
+	int tim_n_ = 0;
+	std::atomic<bool> slam_orient_{true};
 	static constexpr size_t kHist = 2048;
 	Hist hist_[kHist];
 	size_t hist_n_ = 0; // total written (index = n % kHist)

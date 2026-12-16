@@ -169,32 +169,51 @@ class Passthrough:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "driver", "deoculus", "tuning.json")
-DEFAULTS = {"ipd_mm": 63.5, "map_scale": 1.0, "map_k1": 0.0, "map_k2": 0.0, "map_shift_y": 0.0, "map_shift_nasal": 0.0, "map_center": 0.0, "prediction_scale": 1.0, "gyro_gain": 1.016, "slam_position": 1,
-            "neck_forward_m": 0.0, "neck_up_m": 0.0, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 1, "controller_dots": 1, "light_correction": 1}
-SLIDERS = [  # key, label, min, max, resolution
-    ("ipd_mm", "IPD - distance between your pupils (mm), Meta default 63.5", 56.0, 72.0, 0.5),
-    ("map_scale", "Lens map: overall size (1 = Meta)", 0.90, 1.10, 0.002),
-    ("map_k1", "Lens map: k1 (r^2 term; - shrinks the centre bulge)", -0.20, 0.20, 0.002),
-    ("map_k2", "Lens map: k2 (r^4 term; + pins the outer edges back)", -0.20, 0.20, 0.002),
-    ("map_center", "Lens map: centre size (0 = Meta; + shrinks the middle)", -0.10, 0.10, 0.002),
-    ("map_shift_y", "Lens map: centre shift up(+)/down(-) (px)", -40, 40, 1),
-    ("map_shift_nasal", "Lens map: centre shift toward nose(+)/temples(-) (px)", -40, 40, 1),
-    ("prediction_scale", "Motion prediction (1 = normal, 0 = off)", 0.0, 1.5, 0.05),
-    ("gyro_gain", "Rotation speed (gyro scale; 1.016 measured against Meta)", 0.95, 1.05, 0.001),
-    ("slam_position", "Camera position tracking (1 = on, 0 = off: rotation only)", 0, 1, 1),
-    ("neck_forward_m", "Neck model, camera tracking off: eyes in front of pivot (m)", 0.0, 0.20, 0.005),
-    ("neck_up_m", "Neck model, camera tracking off: eyes above pivot (m)", 0.0, 0.20, 0.005),
-    ("controller_filter", "Controller tracking (1 = Kalman filter, 0 = previous method)", 0, 1, 1),
-    ("slam_mid_exposure", "Head-tracking frame time (1 = middle of exposure, 0 = start)", 0, 1, 1),
-    ("auto_exposure", "Head-tracking camera auto-exposure (1 = on, 0 = fixed)", 0, 1, 1),
-    ("light_correction", "Head drift correction from room lights (1 = on, 0 = off)", 0, 1, 1),
-    ("controller_dots", "Controller frames with only 2-4 LEDs visible (1 = used, 0 = ignored)", 0, 1, 1),
-    ("controller_smoothing", "Controller jitter smoothing (1 = default; higher = smoother, lower = crisper)", 0.3, 4.0, 0.1),
+DEFAULTS = {"ipd_mm": 63.5, "map_scale": 1.0, "map_k1": 0.0, "map_k2": 0.0, "map_shift_y": 0.0, "map_shift_nasal": 0.0, "map_center": 0.0, "prediction_scale": 1.0, "gyro_gain": 1.0, "slam_position": 1,
+            "neck_forward_m": 0.0, "neck_up_m": 0.0, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 0, "controller_dots": 1, "light_correction": 0, "eye_forward_m": 0.0, "max_motion_blur_px": 0, "pose_extra_ms": 0, "angular_accel": 1, "slam_orientation": 1, "head_filter": 1, "head_filter_accel_noise": 0.1, "head_filter_camera_noise_mm": 3.0, "camera_time_offset_ms": 0}
+# Sliders by page: (page, [(key, label, min, max, resolution), ...])
+PAGES = [
+    ("Head rotation", [
+        ("gyro_gain", "Rotation speed (gyro scale; 1.000 measured against a Vive tracker)", 0.95, 1.05, 0.001),
+        ("prediction_scale", "Motion prediction (1 = normal, 0 = off)", 0.0, 1.5, 0.05),
+        ("pose_extra_ms", "Extra age to predict over (ms; raise if the view trails your head)", 0, 20, 0.5),
+        ("slam_orientation", "Camera tracking corrects head rotation (1 = on, 0 = off, for A/B tests)", 0, 1, 1),
+        ("angular_accel", "Send angular acceleration to SteamVR's prediction (1 = on, 0 = off)", 0, 1, 1),
+    ]),
+    ("Head position", [
+        ("slam_position", "Camera position tracking (1 = on, 0 = off: rotation only)", 0, 1, 1),
+        ("head_filter", "Position filter (1 = Kalman filter, 0 = old bridge + glide, for A/B tests)", 0, 1, 1),
+        ("head_filter_accel_noise", "Filter: doubt the accelerometer (higher = follows the cameras more)", 0.02, 1.0, 0.01),
+        ("head_filter_camera_noise_mm", "Filter: doubt camera positions, mm (higher = smoother, leans on the IMU)", 1.0, 20.0, 0.5),
+        ("eye_forward_m", "Eyes in front of headset origin (m) - camera tracking on (- = further back)", -0.08, 0.08, 0.005),
+        ("light_correction", "Drift correction from room lights (0 = off - default, it made the position bounce; 1 = on)", 0, 1, 1),
+        ("neck_forward_m", "Neck model, camera tracking off: eyes in front of pivot (m)", 0.0, 0.20, 0.005),
+        ("neck_up_m", "Neck model, camera tracking off: eyes above pivot (m)", 0.0, 0.20, 0.005),
+    ]),
+    ("Head cameras", [
+        ("slam_mid_exposure", "Frame time (0 = timestamp as is - correct; 1 = old: + half the exposure)", 0, 1, 1),
+        ("camera_time_offset_ms", "Camera time offset vs the motion sensor (ms; click the slider, then arrow keys = 0.01 ms steps)", -15, 5, 0.01),
+        ("auto_exposure", "Auto-exposure (1 = on, 0 = fixed)", 0, 1, 1),
+        ("max_motion_blur_px", "Shorter exposure while turning - max smear in px (0 = off)", 0.0, 10.0, 0.5),
+    ]),
+    ("Controllers", [
+        ("controller_filter", "Controller tracking (1 = Kalman filter, 0 = previous method)", 0, 1, 1),
+        ("controller_dots", "Frames with only 2-4 LEDs visible (1 = used, 0 = ignored)", 0, 1, 1),
+        ("controller_smoothing", "Jitter smoothing (1 = default; higher = smoother, lower = crisper)", 0.3, 4.0, 0.1),
+    ]),
+    ("Display & lens", [
+        ("ipd_mm", "IPD - distance between your pupils (mm), Meta default 63.5", 56.0, 72.0, 0.5),
+        ("map_scale", "Lens map: overall size (1 = Meta)", 0.90, 1.10, 0.002),
+        ("map_k1", "Lens map: k1 (r^2 term; - shrinks the centre bulge)", -0.20, 0.20, 0.002),
+        ("map_k2", "Lens map: k2 (r^4 term; + pins the outer edges back)", -0.20, 0.20, 0.002),
+        ("map_center", "Lens map: centre size (0 = Meta; + shrinks the middle)", -0.10, 0.10, 0.002),
+        ("map_shift_y", "Lens map: centre shift up(+)/down(-) (px)", -40, 40, 1),
+        ("map_shift_nasal", "Lens map: centre shift toward nose(+)/temples(-) (px)", -40, 40, 1),
+    ]),
 ]
-# retired experiments: always written at their neutral values
+SLIDERS = [sl for _page, items in PAGES for sl in items]
 FIXED = {"map_flip_x": 0, "map_flip_y": 0, "map_swap_eyes": 0, "scanout_ms": 0, "scanout_test_dps": 60,
-         "gravity_gain": 1.0, "display_pitch_deg": 0.0, "display_yaw_deg": 0.0, "display_roll_deg": 0.0,
-         "eye_forward_m": 0.0}
+         "gravity_gain": 1.0, "display_pitch_deg": 0.0, "display_yaw_deg": 0.0, "display_roll_deg": 0.0}
 
 # ---------------- camera-overlap panel (for camera calibration) ----------------
 # Shows, per controller, how many of its LEDs each camera sees (from the driver's shared memory
@@ -342,17 +361,35 @@ class App:
         self.pending = None
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
-        for row, (key, label, lo, hi, res) in enumerate(SLIDERS):
-            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
-            if key.startswith("__"):
-                continue
-            var = tk.DoubleVar(value=self.vals[key])
-            s = tk.Scale(frm, from_=lo, to=hi, resolution=res, orient="horizontal", length=420,
-                         variable=var, command=lambda _v, k=key: self.changed(k))
-            s.grid(row=row, column=1, sticky="we")
-            self.vars[key] = var
+        # one tab per area, so only the sliders for what you're working on are on screen
+        nb = ttk.Notebook(frm)
+        nb.grid(row=0, column=0, columnspan=2, sticky="nsew")
+        for page, items in PAGES:
+            pg = ttk.Frame(nb, padding=8)
+            nb.add(pg, text=page)
+            for row, (key, label, lo, hi, res) in enumerate(items):
+                ttk.Label(pg, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
+                var = tk.DoubleVar(value=self.vals[key])
+                s = tk.Scale(pg, from_=lo, to=hi, resolution=res, orient="horizontal", length=420,
+                             variable=var, command=lambda _v, k=key: self.changed(k))
+                s.grid(row=row, column=1, sticky="we")
+                # clicking a slider gives it the keyboard: arrow keys then step it by its resolution
+                # (instead of the tab bar switching pages)
+                s.bind("<Button-1>", lambda e, w=s: w.focus_set(), add="+")
+                s.bind("<FocusIn>", lambda e, w=s: w.configure(highlightbackground="#3a7bd5", highlightthickness=2))
+                s.bind("<FocusOut>", lambda e, w=s: w.configure(highlightthickness=0))
+
+                def step(e, w=s, v=var, k=key, r=res, lo=lo, hi=hi, d=1):
+                    v.set(round(min(hi, max(lo, v.get() + d * r)), 6))
+                    self.changed(k)
+                    return "break"
+                s.bind("<Right>", step)
+                s.bind("<Up>", step)
+                s.bind("<Left>", lambda e, f=step: f(e, d=-1))
+                s.bind("<Down>", lambda e, f=step: f(e, d=-1))
+                self.vars[key] = var
         btns = ttk.Frame(frm)
-        btns.grid(row=len(SLIDERS), column=0, columnspan=2, pady=(10, 0), sticky="w")
+        btns.grid(row=1, column=0, columnspan=2, pady=(10, 0), sticky="w")
         ttk.Button(btns, text="Reset to defaults", command=self.reset).pack(side="left")
         self.pt = Passthrough()
         self.pt_btn = ttk.Button(btns, text="Passthrough on (F8)", command=self.toggle_pt)
@@ -373,7 +410,7 @@ class App:
         self.pt_msg = ""
         self.poll_pt()
         self.status = ttk.Label(frm, text=f"Writing {PATH}")
-        self.status.grid(row=len(SLIDERS) + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.save()  # writes the retired experiments back to neutral straight away
 
     def changed(self, _key):

@@ -32,3 +32,6 @@ driver/deoculus/record_*
 __pycache__/
 driver/deoculus/slam/camera_corrections.json*
 driver/deoculus/controllers/*.before-crop-fix
+/tracker-check.csv
+/timing-sweep.csv
+*.npz

@@ -112,9 +112,11 @@ def main():
             "calib_accel_bias": [0.0] * 9,
             "calib_gyro_bias": [0.0] * 12,
             "imu_update_rate": 1000.0,
-            # same noise model Monado uses for the Rift S IMU
-            "accel_noise_std": [0.016] * 3,
-            "gyro_noise_std": [0.000282] * 3,
+            # IMU noise densities measured on a still headset (accel ~5e-4 m/s^2/sqrt(Hz), gyro ~3.4e-5
+            # rad/s/sqrt(Hz)) x ~5 for margin. Monado's values (0.016 / 0.000282) are 30x / 8x higher,
+            # which made Basalt barely trust the IMU: wander at rest and drift on fast turns.
+            "accel_noise_std": [0.003] * 3,
+            "gyro_noise_std": [0.00015] * 3,
             "accel_bias_std": [0.001] * 3,
             "gyro_bias_std": [0.0001] * 3,
             "cam_time_offset_ns": 0,
@@ -126,6 +128,13 @@ def main():
             json.dump(calib_for(n), fh, indent=4)
 
     config = json.load(open(BASALT_CONFIG))
+    # de-oculus changes to the stock config:
+    #  - 4 pyramid levels (was 3): a fast head turn moves features 25-50 px between the 30 Hz
+    #    head-tracking frames, more than 3 levels can follow; losing them likely makes the
+    #    position drift with every turn
+    #  - 40 px detection grid (was 60): ~2x the features per camera, for dim rooms
+    config["value0"]["config.optical_flow_levels"] = 4
+    config["value0"]["config.optical_flow_detection_grid_size"] = 40
     with open(os.path.join(OUT, "rifts_config.json"), "w") as fh:
         json.dump(config, fh, indent=4)
     print("wrote", OUT)
