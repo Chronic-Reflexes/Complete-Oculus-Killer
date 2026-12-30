@@ -1,0 +1,17 @@
+{
+  "focal_px": 824.36,
+  "k1": 0.26225,
+  "k2": 0.05159,
+  "k3": 0.20712,
+  "norm_radius_px": 700,
+  "ab_red": 1.00086,
+  "ab_blue": 1.00068,
+  "left_cx": 605.0,
+  "left_cy": 717.0,
+  "right_cx": 669.0,
+  "right_cy": 717.0,
+  "ipd_mm": 63.5,
+  "pose_extra_ms": 5.4,
+  "max_motion_blur_px": 5.0,
+  "room_map": 0
+}

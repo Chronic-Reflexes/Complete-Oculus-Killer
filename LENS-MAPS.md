@@ -140,6 +140,9 @@ The JSON format above replaces that once the contributor tool lands.
 
 ## Which headsets
 
+**The driver only supports the Rift S.** This table is only about which headsets the measuring method could work
+for, if someone wants to add support for another one themselves.
+
 | Headset | Can it be measured? | Notes |
 |---|---|---|
 | Oculus Rift S | Yes | Done. Needs Unknown Sources on. |

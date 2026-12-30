@@ -46,3 +46,9 @@ driver/deoculus/slam/sixpos/
 *.csv
 *.obj
 repo-export/
+/logs/*
+/recordings/*
+!/logs/.gitkeep
+!/recordings/.gitkeep
+/_to_delete/
+/backups/

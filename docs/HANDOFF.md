@@ -76,7 +76,7 @@ recognise the room. `room_map.h` (features, stereo distance, matching; no OpenCV
 - `gyro_gain`: the table below says 1.000, but `tuning.json` has 1.016, and with it the Dec 19 recording
   reads 0.996 of the Vive tracker. Re-measure before changing it.
 
-Originals from before these changes: `backup-2026-12-23/`. Test tools: `reprojection-test.py`,
+Originals from before these changes: `backups/backup-2026-12-23/`. Test tools: `reprojection-test.py`,
 `warp-capture.py`, `warp-compare.py` (de-oculus vs Meta).
 
 ## Goal and ground rules
@@ -101,7 +101,7 @@ The owner wants issues fixed **at the root**, not band-aided. Rules that still a
 ## Layout and build
 
 - Project on the owner's PC: `E:\custom apps\de-oculus` (repo root).
-- Build + register the driver: `powershell -ExecutionPolicy Bypass -File .\06-build-and-register.ps1`.
+- Build + register the driver: `powershell -ExecutionPolicy Bypass -File .\scripts\06-build-and-register.ps1`.
   Restart SteamVR after building.
 - Basalt (Monado's fork, VIT API) is built separately by `15-build-basalt.ps1` into `basalt.dll`.
   The tree is fetched locally, not in the repo.
@@ -159,7 +159,7 @@ The owner reports the turning/lean artefact is now ~5 mm or less after some play
 ## Measurements to compare against (Vive tracker fixed to the visor front)
 
 Tools: `27-tracker-check.py` (30 s, 15 s countdown; also triggers the driver's pipeline
-recording), analysis in `tools/analysis/` (see below).
+recording), analysis in `scripts/analysis/` (see below).
 
 | | Dec 15 (before fixes) | Dec 16 13:00 (current settings) |
 |---|---|---|
@@ -229,10 +229,10 @@ iterations). A GPU solve of that matrix does not change the frame rate.
 - `27-tracker-check.py`: SteamVR head (current + 25 ms predicted) vs a Vive tracker.
 - `28-camera-timing-sweep.py`: steps `camera_time_offset_ms` through a list while recording vs the
   tracker.
-- `tools/analysis/pipeline_vs_tracker.py`: per-stage drift, fast error and timing vs the tracker,
+- `scripts/analysis/pipeline_vs_tracker.py`: per-stage drift, fast error and timing vs the tracker,
   plus drift vs cumulative turning (`DEOCULUS_ROOT` = folder holding `tracker-check.csv` and
   `driver/deoculus/slam/pipeline.csv`).
-- `tools/analysis/imu_lever_and_accel.py`: IMU lever arm from accelerometer physics, an
+- `scripts/analysis/imu_lever_and_accel.py`: IMU lever arm from accelerometer physics, an
   accelerometer scale check, and Basalt error split into timing vs lever.
 - Log lines worth watching: `[deoculus head] position filter ...` (camera vs IMU prediction, mm),
   `[deoculus slam] camera frames ... latency`, `turning: cameras vs IMU rotation ...`,
