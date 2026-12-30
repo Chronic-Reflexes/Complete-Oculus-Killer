@@ -17,6 +17,8 @@
 #include <cstring>
 #include <deque>
 
+#include "rest_detect.h"
+
 namespace ekf {
 
 struct V3 { double x = 0, y = 0, z = 0; };
@@ -120,16 +122,33 @@ public:
 	V3 imu_pos; // IMU position in the LED-model frame
 
 	bool Ok() const { return ok_; }
+	bool Resting() const { return resting_; }
 	const State &Cur() const { return s_; }
+	int rest_held = 0;          // camera/dot updates ignored because the IMU says the controller is still
+	double rest_held_max = 0;   // largest ignored position disagreement (m)
 
 	// IMU sample (factory-calibrated: accel m/s^2, gyro rad/s, body frame), host time in us.
 	void Imu(int64_t t, const V3 &a, const V3 &w)
 	{
-		hist_.push_back({t, a, w});
+		hist_.push_back({t, a, w, false});
 		while (hist_.size() > 400) hist_.pop_front(); // ~0.8 s at 500 Hz
+		double dt = 0.002;
+		if (hist_.size() >= 2) dt = (t - hist_[hist_.size() - 2].t) * 1e-6;
+		if (dt < 0) dt = 0;
+		if (dt > 0.05) dt = 0.05;
+		// lying on something (see rest_detect.h), not just a hand holding it steady
+		{
+			const V3 wc = sub(w, ok_ ? s_.bg : keep_bg_);
+			const double aa[3] = {a.x, a.y, a.z}, ww[3] = {wc.x, wc.y, wc.z};
+			resting_ = rest_.Add(dt, aa, ww);
+		}
+		hist_.back().rest = resting_;
 		if (!ok_) return;
-		Propagate(s_, t, a, w);
-		if (t - last_fix_t_prev_ > 300000) {
+		Propagate(s_, t, a, w, resting_);
+		if (!resting_) rest_off_ = {};
+		if (resting_) {
+			s_.v = {};
+		} else if (t - last_fix_t_prev_ > 300000) {
 			// no camera fixes: orientation stays good (gyro), but position/velocity from the
 			// accelerometer alone drift quadratically; bleed the velocity off
 			s_.v = scl(s_.v, 0.98);
@@ -158,14 +177,14 @@ public:
 		State st = snaps_[k - 1];
 		// propagate up to exactly t with the next sample's readings
 		const Sample *nx = NextSample(st.t);
-		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w, nx->rest);
 		double e = ApplyFix(st, p_origin, R_meas, leds, cams);
 		if (relocked_) {
 			// restarted from this fix (Init reset s_ and the history): replay the newer samples
 			relocked_ = false;
 			for (const Sample &smp : hist_)
 				if (smp.t > s_.t) {
-					Propagate(s_, smp.t, smp.a, smp.w);
+					Propagate(s_, smp.t, smp.a, smp.w, smp.rest);
 					snaps_.push_back(s_);
 				}
 			return e;
@@ -175,7 +194,7 @@ public:
 		snaps_.push_back(st);
 		for (const Sample &smp : hist_)
 			if (smp.t > t) {
-				Propagate(st, smp.t, smp.a, smp.w);
+				Propagate(st, smp.t, smp.a, smp.w, smp.rest);
 				snaps_.push_back(st);
 			}
 		s_ = st;
@@ -196,14 +215,14 @@ public:
 		if (k == 0) return 0; // older than our history
 		State st = snaps_[k - 1];
 		const Sample *nx = NextSample(st.t);
-		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w, nx->rest);
 		int used = ApplyDots(st, dots, n);
 		if (used == 0) return 0;
 		snaps_.resize(k - 1);
 		snaps_.push_back(st);
 		for (const Sample &smp : hist_)
 			if (smp.t > t) {
-				Propagate(st, smp.t, smp.a, smp.w);
+				Propagate(st, smp.t, smp.a, smp.w, smp.rest);
 				snaps_.push_back(st);
 			}
 		s_ = st;
@@ -214,6 +233,7 @@ public:
 	// never have to wait for a fix's replay.
 	struct Snap {
 		bool ok = false;
+		bool still = false;
 		int64_t last_fix = 0;
 		State s; // (P unused)
 		V3 w;    // latest bias-corrected turn rate (body)
@@ -223,9 +243,11 @@ public:
 	{
 		Snap n;
 		n.ok = ok_;
+		n.still = resting_;
 		n.last_fix = last_fix_t_;
 		n.s.t = s_.t; n.s.p = s_.p; n.s.v = s_.v; n.s.R = s_.R; n.s.bg = s_.bg; n.s.ba = s_.ba;
 		n.w = last_w_valid_ ? sub(last_w_, s_.bg) : V3{};
+		if (n.still) { n.s.v = {}; n.w = {}; }
 		n.imu_pos = imu_pos;
 		return n;
 	}
@@ -260,7 +282,7 @@ public:
 	int rejected = 0, relocks = 0;
 
 private:
-	struct Sample { int64_t t; V3 a, w; };
+	struct Sample { int64_t t; V3 a, w; bool rest = false; };
 	bool ok_ = false;
 	State s_;
 	std::deque<Sample> hist_;
@@ -271,6 +293,19 @@ private:
 	int far_count_ = 0;
 	bool relocked_ = false;
 	int64_t last_fix_t_prev_ = 0; // last accepted fix (state time)
+	RestDetector rest_;
+	bool resting_ = false;
+	V3 rest_off_;       // average camera disagreement while held as resting (m)
+	bool RestDisagrees(const V3 &d, double e)
+	{
+		const double lim = e > 0.025 ? 0.025 / e : 1.0;
+		rest_off_ = add(scl(rest_off_, 0.85), scl(d, 0.15 * lim));
+		if (nrm(rest_off_) < 0.012) return false;
+		rest_off_ = {};
+		rest_.Block(1.0);
+		resting_ = false;
+		return true;
+	}
 
 	const Sample *NextSample(int64_t t) const
 	{
@@ -299,7 +334,8 @@ private:
 	}
 	V3 keep_bg_, keep_ba_;
 
-	void Propagate(State &s, int64_t t, const V3 &a_m, const V3 &w_m)
+	// rest: held as resting when this sample arrived (not now: past samples are replayed after a fix)
+	void Propagate(State &s, int64_t t, const V3 &a_m, const V3 &w_m, bool rest)
 	{
 		double dt = (t - s.t) * 1e-6;
 		if (dt <= 0) return;
@@ -309,12 +345,18 @@ private:
 		last_w_valid_ = true;
 		V3 aw = mv(s.R, a);
 		aw.y -= 9.80665;
-		s.p = add(s.p, add(scl(s.v, dt), scl(aw, 0.5 * dt * dt)));
-		s.v = add(s.v, scl(aw, dt));
 		M3 Rold = s.R;
 		M3 dR = expso3(scl(w, dt));
-		s.R = mm(s.R, dR);
-		orthonormalize(s.R);
+		if (rest) {
+			// Sitting still: leftover accelerometer bias must not walk the position, and the
+			// reported origin moves if the orientation keeps integrating a quiet gyro.
+			s.v = {};
+		} else {
+			s.p = add(s.p, add(scl(s.v, dt), scl(aw, 0.5 * dt * dt)));
+			s.v = add(s.v, scl(aw, dt));
+			s.R = mm(s.R, dR);
+			orthonormalize(s.R);
+		}
 		// covariance: P = F P F^T + Q, F sparse
 		static thread_local double F[15 * 15], T1[15 * 15];
 		std::memset(F, 0, sizeof(F));
@@ -352,6 +394,14 @@ private:
 		// far-off fix restarts the filter at once instead of being treated as a bad fix
 		const bool stale = s.t - last_fix_t_prev_ > 300000;
 		if (e > prm.relock_m) {
+			// held as resting: one far-off fix is a bad solve, but not if they keep coming
+			if (resting_) {
+				s.v = {};
+				last_fix_t_ = s.t;
+				rest_held++;
+				if (e > rest_held_max) rest_held_max = e;
+				if (!RestDisagrees(dpos, e)) return e;
+			}
 			// far off: a bad fix, or the filter has lost the controller; restart only if repeated
 			if (stale || ++far_count_ >= 3) {
 				keep_bg_ = s.bg; keep_ba_ = s.ba;
@@ -374,6 +424,17 @@ private:
 		r[0] = dpos.x; r[1] = dpos.y; r[2] = dpos.z;
 		V3 dth = logso3(mm(tr(s.R), Rm));
 		r[3] = dth.x; r[4] = dth.y; r[5] = dth.z;
+		// Lying still, camera fits wander by a few millimetres and a weak one can jump several
+		// centimetres; taking those is the desk jitter. So the pose is held - but the cameras keep a
+		// say: their average disagreement is followed (single jumps limited), and once it is clearly
+		// more than that wander the controller is not lying still, so tracking simply carries on.
+		if (resting_) {
+			s.v = {};
+			last_fix_t_ = s.t;
+			rest_held++;
+			if (e > rest_held_max) rest_held_max = e;
+			if (!RestDisagrees(dpos, e)) return e;
+		}
 		// H (6x15): position rows: I on p, R[ip]x on theta ; rotation rows: I on theta
 		static thread_local double H[6 * 15];
 		std::memset(H, 0, sizeof(H));
@@ -420,7 +481,10 @@ private:
 		double maha = 0;
 		for (int i = 0; i < 6; i++)
 			for (int j = 0; j < 6; j++) maha += r[i] * Si[i * 6 + j] * r[j];
-		if (maha > prm.gate) { rejected++; return e; }
+		if (maha > prm.gate) {
+			rejected++;
+			return e;
+		}
 		// K = P H^T S^-1 (15x6); dx = K r ; P = (I - K H) P
 		static thread_local double K[15 * 6];
 		for (int i = 0; i < 15; i++)
@@ -523,6 +587,14 @@ private:
 		for (int i = 0; i < n && i < 16; i++)
 			if (DotRows(s, dots[i], r, H, var) && Innov(s, H, var, PHt, Si) && maha(r) < prm.dot_gate) { ok[i] = true; agree++; }
 		if (agree < 2) { rejected++; return 0; }
+		if (resting_) {
+			// Same as a full camera fix: while the IMU says still, a few dots must not walk the pose.
+			s.v = {};
+			last_fix_t_ = s.t;
+			last_fix_t_prev_ = s.t;
+			rest_held++;
+			return agree;
+		}
 		int used = 0;
 		for (int i = 0; i < n && i < 16; i++) {
 			if (!ok[i] || !DotRows(s, dots[i], r, H, var) || !Innov(s, H, var, PHt, Si)) continue;

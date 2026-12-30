@@ -2,6 +2,8 @@
 // Protocol details follow the open-source Monado/OpenHMD Rift S driver.
 #pragma once
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -25,9 +27,14 @@ class RiftSDevice {
 public:
 	using LogFn = std::function<void(const std::string &)>;
 	using PoseFn = std::function<void(const HeadState &)>;
-	// every rectified IMU sample: headset-clock time (ns), accel (m/s^2), gyro (rad/s), IMU frame
+	// every rectified IMU sample: headset-clock time (ns), accel (m/s^2), gyro (rad/s, learned bias
+	// removed), IMU frame
 	using ImuFn = std::function<void(int64_t dev_ns, const float accel[3], const float gyro[3])>;
 	void SetImuCallback(ImuFn fn) { imu_fn_ = std::move(fn); }
+	// Residual gyro bias (rad/s, head frame), learned while the headset is still and kept between
+	// sessions. Loaded before the USB thread starts; subtracted from every sample the fusion and
+	// camera tracking see. Empty path disables persistence.
+	void SetGyroBiasFile(const std::string &path);
 	// headset clock (us, 64-bit extended) -> host steady_clock (us), from the IMU stream
 	int64_t DeviceToHostUs(int64_t dev_us) const { return dev_us + host_offset_us_.load(); }
 	int64_t LastImuDeviceUs() const { return last_dev_us_.load(); }
@@ -40,8 +47,9 @@ public:
 	HeadState GetState();
 	void Recenter();         // zero yaw at current heading
 	void SetScreen(bool on);
-	// camera recovery, done on the USB thread: 1 = restart the camera stream, 2 = re-initialise the headset
-	void RequestRecovery(int level) { recover_req_ = level; }
+	void RequestScreen(bool on) { screen_req_ = on ? 1 : 2; NoteWrite(); }
+	// camera recovery, done on the write thread: 1 = restart the camera stream, 2 = re-initialise the headset
+	void RequestRecovery(int level) { recover_req_ = level; NoteWrite(); }
 	void SetRecording(bool on, const std::string &path); // raw IMU + fused pose CSV
 
 	// ---- camera tracking (SLAM) support; times are headset-clock microseconds ----
@@ -67,8 +75,9 @@ public:
 	// orientations sit ahead of (+) or behind (-) their timestamps; resets the sums.
 	bool TakeTimingCheck(double *ms, double *turn_err_deg, int *n);
 	// IMU history for the head position filter: samples newer than after_us, oldest first
-	// (at most max). acc_w = gravity-free world acceleration, q = orientation at that sample.
-	struct ImuStep { int64_t t_us; Quat q; Vec3 acc_w; };
+	// (at most max). acc_w = gravity-free world acceleration of the chip, q = orientation,
+	// w = angular velocity in the world frame (rad/s).
+	struct ImuStep { int64_t t_us; Quat q; Vec3 acc_w; Vec3 w; };
 	size_t HistAfter(int64_t after_us, ImuStep *out, size_t max);
 	// head-tracking (SLAM) frame exposure / gain per camera (firmware camera id 0..4); sent to the
 	// headset with the next camera report (at most ~10 per second)
@@ -78,6 +87,7 @@ public:
 		slam_exp_[cam] = exposure;
 		slam_gain_[cam] = gain;
 		cam_report_dirty_ = true;
+		NoteWrite();
 	}
 	uint16_t SlamExposure(int cam) const { return slam_exp_[cam].load(); }
 	uint8_t SlamGain(int cam) const { return slam_gain_[cam].load(); }
@@ -89,20 +99,41 @@ public:
 
 private:
 	void Run();
+	void WriteLoop();
 	void HandleImuReport(const uint8_t *buf, int len);
 	void HandleStatusReport(const uint8_t *buf, int len);
+	void PollProx();
+	void AcceptProx(bool worn);
 	bool ReadFirmwareBlock(uint8_t block, std::string &out);
 	bool LoadCalibration();
 	int SetFeature(const uint8_t *data, size_t len);
 	void EnableHmd(bool on);
 	void SendCameraReport(bool on);
+	void ApplyScreen(bool on);
+	void NoteWrite();
 	void Log(const char *fmt, ...);
+	void LoadGyroBias();
+	void SaveGyroBias();
 
 	LogFn log_;
 	PoseFn on_pose_;
-	hid_device_ *hmd_ = nullptr, *status_ = nullptr, *ctrl_ = nullptr;
+	hid_device_ *hmd_ = nullptr, *hmd_write_ = nullptr, *status_ = nullptr, *ctrl_ = nullptr;
 	std::thread thread_;
+	std::thread write_thread_;
 	std::atomic<bool> running_{false};
+	std::atomic<bool> write_running_{false};
+	std::mutex write_mutex_;
+	std::condition_variable write_cv_;
+	std::atomic<int> screen_want_{0}; // 1 = on, 2 = off; applied on the write thread
+	std::atomic<bool> screen_lit_{true};
+	std::atomic<bool> prox_worn_{false};
+	std::atomic<bool> prox_seen_{false};
+	// Raw sensor edges chatter for a few hundred ms while the headset is put on or
+	// taken off. The accepted state changes only after the raw reading holds.
+	std::atomic<bool> prox_raw_{false};
+	std::atomic<bool> prox_raw_known_{false};
+	std::atomic<int64_t> prox_raw_since_us_{0};
+	std::atomic<int64_t> last_move_us_{0};
 	std::mutex mutex_;
 	HeadState state_;
 
@@ -117,6 +148,12 @@ private:
 	// fusion
 	Quat q_;
 	Vec3 gyro_bias_;          // residual bias learned at rest
+	std::string gyro_bias_path_;
+	bool gyro_bias_loaded_ = false;
+	Vec3 gyro_bias_disk_{};
+	bool gyro_bias_disk_ok_ = false;
+	bool bias_dirty_ = false;
+	double bias_still_since_save_ = 0;
 	bool have_initial_ = false;
 	double still_time_ = 0;
 	uint64_t samples_ = 0;
@@ -125,6 +162,7 @@ private:
 	std::atomic<double> gravity_gain_{1.0};
 	std::atomic<double> gyro_gain_{1.0};
 	std::atomic<int> recover_req_{0};
+	std::atomic<int> screen_req_{0}; // 1 = on, 2 = off; applied on the USB thread
 	bool have_ts_ = false;
 	uint32_t last_ts32_ = 0;
 	int64_t dev_hi_ = 0;

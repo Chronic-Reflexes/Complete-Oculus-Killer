@@ -38,41 +38,42 @@ def sample_grid(g, fx, fy):
     ix, iy = fx.astype(int), fy.astype(int); ax, ay = (fx - ix)[..., None], (fy - iy)[..., None]
     return g[iy, ix] * (1 - ax) * (1 - ay) + g[iy, ix + 1] * ax * (1 - ay) + g[iy + 1, ix] * (1 - ax) * ay + g[iy + 1, ix + 1] * ax * ay
 
+def sample_ext(g, fx, fy):
+    """like sample_grid, but continues the edge cells instead of repeating the last value"""
+    H, W = g.shape[:2]
+    ix = np.clip(np.floor(fx).astype(int), 0, W - 2); iy = np.clip(np.floor(fy).astype(int), 0, H - 2)
+    ax, ay = (fx - ix)[..., None], (fy - iy)[..., None]
+    return g[iy, ix] * (1 - ax) * (1 - ay) + g[iy, ix + 1] * ax * (1 - ay) + g[iy + 1, ix] * (1 - ax) * ay + g[iy + 1, ix + 1] * ax * ay
+
 r, c = np.mgrid[0:256, 0:256].astype(float)
 out = np.zeros_like(lut)
 for eye, name in ((0, "left"), (1, "right")):
-    # Meta's grid stores (panel-native x, y); with the 90 degree panel rotation that is (eye y, eye x)
+    # Layout of Meta's grid: ROWS run along the eye image's x (row 0 = right edge, ~80 rows for 1280 px),
+    # COLUMNS along its y (column 0 = bottom edge, ~90 columns for 1440 px). Channel 0 is the x tangent,
+    # channel 1 the y tangent (y up; ours is y down).
+    # An earlier version had rows and columns swapped. The lens is round, so the fit below couldn't tell,
+    # but the shorter side then ran out before the bottom of the image and the last value was repeated
+    # there (stretched strip at the bottom of the right eye).
     P = np.frombuffer(z.read(f"{name}_pin.{variant}"), np.float32).reshape(256, 256, 4)[..., :2].astype(np.float64)
-    T = P[..., ::-1].copy()
-    # where does each Meta grid point sit on the eye image? fit an affine grid->pixel map
-    # against the measured map inside Meta's default field of view (lens is rotationally
-    # symmetric, so the fit is well conditioned)
+    T = np.stack([P[..., 0], -P[..., 1]], -1)
     m = np.hypot(T[..., 0], T[..., 1]) < 1.0
     G = lut[eye][..., 2:4]
     zero = np.unravel_index(np.argmin(np.hypot(T[..., 0], T[..., 1])), (256, 256))
     zl = np.unravel_index(np.argmin(np.hypot(G[..., 0], G[..., 1])), G.shape[:2])
-    best = None
-    for sx in (16.0, -16.0):
-        for sy in (16.0, -16.0):
-            a0 = [sx, 0, zl[1] * step - sx * zero[1], 0, sy, zl[0] * step - sy * zero[0]]
-            def resid(a):
-                px = a[0] * c[m] + a[1] * r[m] + a[2]; py = a[3] * c[m] + a[4] * r[m] + a[5]
-                s = sample_grid(G, px / step, py / step)
-                return (s - T[m]).ravel() * 837
-            sol = least_squares(resid, a0)
-            rms = np.sqrt(np.mean(sol.fun ** 2) * 2)
-            if best is None or rms < best[0]:
-                best = (rms, sol.x)
-    a = best[1]
-    print(f"{name}: grid->pixel px = {a[0]:.3f}*col {a[1]:+.3f}*row {a[2]:+.1f}, py = {a[3]:.3f}*col {a[4]:+.3f}*row {a[5]:+.1f}; "
-          f"measured map vs Meta: {best[0]:.2f} px rms")
-    # invert the affine map: for every driver LUT point, which Meta grid point?
-    M = np.array([[a[0], a[1]], [a[3], a[4]]]); Minv = np.linalg.inv(M)
+    # px = a0*row + a1, py = a2*col + a3 fitted against the measured map
+    def resid(a):
+        s = sample_grid(G, (a[0] * r[m] + a[1]) / step, (a[2] * c[m] + a[3]) / step)
+        return (s - T[m]).ravel() * 837
+    sol = least_squares(resid, [-16.0, zl[1] * step + 16.0 * zero[0], -16.0, zl[0] * step + 16.0 * zero[1]])
+    a = sol.x
+    print(f"{name}: px = {a[0]:.3f}*row {a[1]:+.1f}, py = {a[2]:.3f}*col {a[3]:+.1f}; "
+          f"measured map vs Meta: {np.sqrt(np.mean(sol.fun ** 2) * 2):.2f} px rms")
+    # which Meta grid point does every driver map point need?
     yy, xx = np.mgrid[0:gh, 0:gw].astype(float)
-    px, py = xx * step - a[2], yy * step - a[5]
-    gc = Minv[0, 0] * px + Minv[0, 1] * py
-    gr = Minv[1, 0] * px + Minv[1, 1] * py
-    green = sample_grid(T, gc, gr)
+    gr, gc = (xx * step - a[1]) / a[0], (yy * step - a[3]) / a[2]
+    if min(gr.min(), gc.min()) < -1:
+        sys.exit(f"{name}: the map would need data outside Meta's grid - not writing anything")
+    green = sample_ext(T, gc, gr)
     out[eye][..., 2:4] = green
     # keep the measured colour fringe: red/blue relative to green
     out[eye][..., 0:2] = green + (lut[eye][..., 0:2] - lut[eye][..., 2:4])

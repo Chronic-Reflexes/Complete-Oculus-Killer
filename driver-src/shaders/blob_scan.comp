@@ -1,0 +1,253 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform PC {
+    int width;
+    int height;
+    int cam;
+    int pass_id;
+    int grow;
+    int seed;
+    int cent_sub;
+    int max_blobs;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer Img { uint pix[]; };
+layout(set = 0, binding = 1) buffer Labels { int labels[]; };
+layout(set = 0, binding = 2) buffer StatsN { int stat_n[]; };
+layout(set = 0, binding = 3) buffer StatsPeak { int stat_peak[]; };
+layout(set = 0, binding = 4) buffer StatsSw { int stat_sw[]; };
+layout(set = 0, binding = 5) buffer StatsSx { int stat_sx[]; };
+layout(set = 0, binding = 6) buffer StatsSy { int stat_sy[]; };
+layout(set = 0, binding = 7) buffer Blobs { int blob_words[]; };
+layout(set = 0, binding = 8) buffer Counters { int counters[]; };
+layout(set = 0, binding = 9) buffer CoreLabels { int core_labels[]; };
+layout(set = 0, binding = 10) buffer CoreN { int core_n[]; };
+layout(set = 0, binding = 11) buffer CoreSw { int core_sw[]; };
+layout(set = 0, binding = 12) buffer CoreSx { int core_sx[]; };
+layout(set = 0, binding = 13) buffer CoreSy { int core_sy[]; };
+layout(set = 0, binding = 14) buffer Cores { int core_words[]; };
+layout(set = 0, binding = 15) buffer BrightIdx { int bright_idx[]; };
+layout(set = 0, binding = 16) buffer CoreIdx { int core_idx[]; };
+layout(set = 0, binding = 17) buffer Indirect { uint indirect[]; };
+
+const int kMaxCores = 8192;
+const int kMaxPix = 5 * 640 * 480;
+
+int idx_of(int cam, int x, int y) { return (cam * pc.height + y) * pc.width + x; }
+
+int find_root(int x) {
+    for (int k = 0; k < 128; k++) {
+        int p = labels[x];
+        if (p < 0 || p == x) return x;
+        x = p;
+    }
+    return x;
+}
+
+int find_core(int x) {
+    for (int k = 0; k < 128; k++) {
+        int p = core_labels[x];
+        if (p < 0 || p == x) return x;
+        x = p;
+    }
+    return x;
+}
+
+void unite(int a, int b) {
+    for (int k = 0; k < 64; k++) {
+        a = find_root(a);
+        b = find_root(b);
+        if (a == b) return;
+        int hi = max(a, b);
+        int lo = min(a, b);
+        int old = atomicMin(labels[hi], lo);
+        if (old == hi) {
+            atomicOr(counters[1], 1);
+            return;
+        }
+        if (old < 0) return;
+    }
+}
+
+void unite_core(int a, int b) {
+    if (labels[a] != labels[b]) return;
+    for (int k = 0; k < 64; k++) {
+        a = find_core(a);
+        b = find_core(b);
+        if (a == b) return;
+        int hi = max(a, b);
+        int lo = min(a, b);
+        int old = atomicMin(core_labels[hi], lo);
+        if (old == hi) return;
+        if (old < 0) return;
+    }
+}
+
+int core_threshold(int peak) {
+    return peak >= 250 ? 230 : peak * 9 / 10;
+}
+
+bool splittable(int root) {
+    if (root < 0) return false;
+    int n = stat_n[root];
+    int peak = stat_peak[root];
+    int sw = stat_sw[root];
+    if (stat_peak[root] < pc.seed || n < 3 || n > 6000 || sw <= 0) return false;
+    return n > 60 && peak >= 200;
+}
+
+void decode(int i, out int cam, out int x, out int y) {
+    int plane = pc.width * pc.height;
+    cam = i / plane;
+    int rem = i - cam * plane;
+    y = rem / pc.width;
+    x = rem - y * pc.width;
+}
+
+void write_indirect(int count) {
+    if (count < 0 || count > kMaxPix) {
+        counters[3] = 1;
+        count = 0;
+    }
+    indirect[0] = (uint(count) + 255u) / 256u;
+    indirect[1] = 1u;
+    indirect[2] = 1u;
+}
+
+void main() {
+    int pass = pc.pass_id;
+    if (pass == 10 || pass == 11) {
+        if (gl_WorkGroupID.x != 0u || gl_LocalInvocationIndex != 0u) return;
+        write_indirect(pass == 10 ? counters[4] : counters[5]);
+        return;
+    }
+
+    int i;
+    int x;
+    int y;
+    int cam;
+    if (pass == 0 || pass == 5) {
+        x = int(gl_GlobalInvocationID.x);
+        y = int(gl_GlobalInvocationID.y);
+        cam = int(gl_GlobalInvocationID.z);
+        if (x >= pc.width || y >= pc.height) return;
+        i = idx_of(cam, x, y);
+    } else {
+        int lid = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex);
+        int count = (pass >= 6) ? counters[5] : counters[4];
+        if (lid >= count) return;
+        i = (pass >= 6) ? core_idx[lid] : bright_idx[lid];
+        decode(i, cam, x, y);
+    }
+    int v = int(pix[i]);
+
+    if (pass == 0) {
+        if (v >= pc.grow || v >= pc.seed) {
+            labels[i] = i;
+            int slot = atomicAdd(counters[4], 1);
+            if (slot < 0 || slot >= kMaxPix) counters[3] = 1;
+            else bright_idx[slot] = i;
+        } else {
+            labels[i] = -1;
+        }
+        return;
+    }
+    if (pass == 5) {
+        int root = labels[i];
+        if (!splittable(root) || v < core_threshold(stat_peak[root])) {
+            core_labels[i] = -1;
+        } else {
+            core_labels[i] = i;
+            int slot = atomicAdd(counters[5], 1);
+            if (slot < 0 || slot >= kMaxPix) counters[3] = 1;
+            else core_idx[slot] = i;
+        }
+        return;
+    }
+    if (pass >= 6) {
+        if (core_labels[i] < 0) return;
+        if (pass == 6) {
+            if (x + 1 < pc.width && core_labels[idx_of(cam, x + 1, y)] >= 0)
+                unite_core(i, idx_of(cam, x + 1, y));
+            if (y + 1 < pc.height && core_labels[idx_of(cam, x, y + 1)] >= 0)
+                unite_core(i, idx_of(cam, x, y + 1));
+            return;
+        }
+        if (pass == 7) {
+            core_labels[i] = find_core(i);
+            return;
+        }
+        if (pass == 8) {
+            int root = core_labels[i];
+            int blob = labels[i];
+            int t = core_threshold(stat_peak[blob]);
+            int w = v - t + 1;
+            atomicAdd(core_n[root], 1);
+            atomicAdd(core_sw[root], w);
+            atomicAdd(core_sx[root], w * x);
+            atomicAdd(core_sy[root], w * y);
+            return;
+        }
+        if (pass == 9) {
+            if (core_labels[i] != i) return;
+            int n = core_n[i];
+            int sw = core_sw[i];
+            if (n < 2 || sw <= 0) return;
+            int slot = atomicAdd(counters[2], 1);
+            if (slot >= kMaxCores) {
+                counters[3] = 1;
+                return;
+            }
+            int o = slot * 8;
+            core_words[o + 0] = cam;
+            core_words[o + 1] = labels[i];
+            core_words[o + 2] = n;
+            core_words[o + 3] = core_sx[i];
+            core_words[o + 4] = core_sy[i];
+            core_words[o + 5] = sw;
+            core_words[o + 6] = 0;
+            core_words[o + 7] = 0;
+        }
+        return;
+    }
+    if (labels[i] < 0) return;
+
+    if (pass == 1) {
+        if (x + 1 < pc.width && labels[idx_of(cam, x + 1, y)] >= 0) unite(i, idx_of(cam, x + 1, y));
+        if (y + 1 < pc.height && labels[idx_of(cam, x, y + 1)] >= 0) unite(i, idx_of(cam, x, y + 1));
+        return;
+    }
+    if (pass == 2) {
+        labels[i] = find_root(i);
+        return;
+    }
+    if (pass == 3) {
+        int r = labels[i];
+        int w = v - pc.cent_sub;
+        if (w < 0) w = 0;
+        if (v >= pc.seed) atomicAdd(stat_n[r], 1);
+        atomicMax(stat_peak[r], v);
+        atomicAdd(stat_sw[r], w);
+        atomicAdd(stat_sx[r], w * x);
+        atomicAdd(stat_sy[r], w * y);
+        return;
+    }
+    if (pass == 4) {
+        if (labels[i] != i) return;
+        int n = stat_n[i];
+        int sw = stat_sw[i];
+        if (stat_peak[i] < pc.seed || n < 3 || n > 6000 || sw <= 0) return;
+        int slot = atomicAdd(counters[0], 1);
+        if (slot >= pc.max_blobs) return;
+        int o = slot * 8;
+        blob_words[o + 0] = cam;
+        blob_words[o + 1] = i;
+        blob_words[o + 2] = n;
+        blob_words[o + 3] = stat_peak[i];
+        blob_words[o + 4] = stat_sx[i];
+        blob_words[o + 5] = stat_sy[i];
+        blob_words[o + 6] = sw;
+        blob_words[o + 7] = 0;
+    }
+}

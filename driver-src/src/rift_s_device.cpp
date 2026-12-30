@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -97,20 +98,40 @@ void RiftSDevice::Log(const char *fmt, ...)
 	if (log_) log_(std::string("[deoculus] ") + buf);
 }
 
-int RiftSDevice::SetFeature(const uint8_t *data, size_t len) { return hid_send_feature_report(hmd_, data, len); }
+int RiftSDevice::SetFeature(const uint8_t *data, size_t len)
+{
+	// Feature reports block for several milliseconds. They go out on their own handle so the
+	// IMU read thread is not stuck behind HidD_SetFeature.
+	hid_device_ *h = hmd_write_ ? hmd_write_ : hmd_;
+	if (!h) return -1;
+	return hid_send_feature_report(h, data, len);
+}
+
+void RiftSDevice::NoteWrite()
+{
+	write_cv_.notify_one();
+}
 
 bool RiftSDevice::Start()
 {
 	if (hid_init() != 0) { Log("hid_init failed"); return false; }
 	hid_device_info *list = hid_enumerate(kVid, kPid);
+	std::string hmd_path;
 	for (hid_device_info *d = list; d; d = d->next) {
 		hid_device *h = nullptr;
-		if (d->interface_number == kIntfHmd && !hmd_) h = hmd_ = hid_open_path(d->path);
-		else if (d->interface_number == kIntfStatus && !status_) h = status_ = hid_open_path(d->path);
+		if (d->interface_number == kIntfHmd && !hmd_) {
+			h = hmd_ = hid_open_path(d->path);
+			if (h) hmd_path = d->path;
+		} else if (d->interface_number == kIntfStatus && !status_) h = status_ = hid_open_path(d->path);
 		// controllers (interface 8) are read by RiftSControllers on its own thread
 		if (h) hid_set_nonblocking(h, 1);
 	}
 	hid_free_enumeration(list);
+	if (hmd_ && !hmd_path.empty()) {
+		hmd_write_ = hid_open_path(hmd_path.c_str());
+		if (hmd_write_) hid_set_nonblocking(hmd_write_, 1);
+		else Log("headset write handle failed; feature reports will share the IMU handle");
+	}
 	if (!hmd_ || !status_) {
 		Log("Rift S not found or busy (hmd=%p status=%p). Close any wake script and check the USB cable.", (void *)hmd_,
 		    (void *)status_);
@@ -146,25 +167,90 @@ bool RiftSDevice::Start()
 	}
 	EnableHmd(true);
 	SetScreen(true);
+	last_move_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
+	                    std::chrono::steady_clock::now().time_since_epoch()).count();
 	Log("headset enabled");
 
 	running_ = true;
+	write_running_ = true;
 	thread_ = std::thread(&RiftSDevice::Run, this);
+	write_thread_ = std::thread(&RiftSDevice::WriteLoop, this);
 	return true;
+}
+
+void RiftSDevice::SetGyroBiasFile(const std::string &path)
+{
+	gyro_bias_path_ = path;
+	LoadGyroBias();
+}
+
+void RiftSDevice::LoadGyroBias()
+{
+	if (gyro_bias_path_.empty()) return;
+	FILE *f = std::fopen(gyro_bias_path_.c_str(), "r");
+	if (!f) {
+		Log("gyro bias: no saved offset yet; it will be learned while the headset sits still");
+		return;
+	}
+	double x = 0, y = 0, z = 0;
+	int n = std::fscanf(f, "%lf %lf %lf", &x, &y, &z);
+	std::fclose(f);
+	if (n != 3 || std::fabs(x) > 0.15 || std::fabs(y) > 0.15 || std::fabs(z) > 0.15) {
+		Log("gyro bias: saved offset ignored");
+		return;
+	}
+	gyro_bias_ = {x, y, z};
+	gyro_bias_disk_ = gyro_bias_;
+	gyro_bias_disk_ok_ = true;
+	gyro_bias_loaded_ = true;
+	Log("gyro bias: starting from saved %.4f %.4f %.4f rad/s (%.2f %.2f %.2f deg/s)", x, y, z,
+	    x * 180 / kPi, y * 180 / kPi, z * 180 / kPi);
+}
+
+void RiftSDevice::SaveGyroBias()
+{
+	if (gyro_bias_path_.empty()) return;
+	std::string tmp = gyro_bias_path_ + ".tmp";
+	FILE *f = std::fopen(tmp.c_str(), "w");
+	if (!f) {
+		Log("gyro bias: could not write %s", tmp.c_str());
+		return;
+	}
+	std::fprintf(f, "%.6f %.6f %.6f\n", gyro_bias_.x, gyro_bias_.y, gyro_bias_.z);
+	std::fclose(f);
+	std::remove(gyro_bias_path_.c_str());
+	if (std::rename(tmp.c_str(), gyro_bias_path_.c_str()) != 0) {
+		std::remove(tmp.c_str());
+		Log("gyro bias: could not replace %s", gyro_bias_path_.c_str());
+		return;
+	}
+	double dx = gyro_bias_.x - gyro_bias_disk_.x, dy = gyro_bias_.y - gyro_bias_disk_.y, dz = gyro_bias_.z - gyro_bias_disk_.z;
+	if (!gyro_bias_disk_ok_ || std::fabs(dx) > 0.0005 || std::fabs(dy) > 0.0005 || std::fabs(dz) > 0.0005)
+		Log("gyro bias saved: %.4f %.4f %.4f rad/s", gyro_bias_.x, gyro_bias_.y, gyro_bias_.z);
+	gyro_bias_disk_ = gyro_bias_;
+	gyro_bias_disk_ok_ = true;
+	bias_dirty_ = false;
 }
 
 void RiftSDevice::Stop()
 {
 	SetRecording(false, "");
-	if (running_.exchange(false) && thread_.joinable()) thread_.join();
+	if (running_.exchange(false)) {
+		write_cv_.notify_all();
+		if (thread_.joinable()) thread_.join();
+		if (write_thread_.joinable()) write_thread_.join();
+	}
+	write_running_ = false;
+	if (bias_dirty_ || gyro_bias_loaded_) SaveGyroBias();
 	if (hmd_) {
 		EnableHmd(false);
 		Log("headset disabled");
 	}
+	if (hmd_write_ && hmd_write_ != hmd_) hid_close(hmd_write_);
 	if (hmd_) hid_close(hmd_);
 	if (status_) hid_close(status_);
 	if (ctrl_) hid_close(ctrl_);
-	hmd_ = status_ = ctrl_ = nullptr;
+	hmd_ = hmd_write_ = status_ = ctrl_ = nullptr;
 }
 
 void RiftSDevice::EnableHmd(bool on)
@@ -196,11 +282,22 @@ void RiftSDevice::SendCameraReport(bool on)
 	SetFeature(cam, sizeof(cam));
 }
 
-void RiftSDevice::SetScreen(bool on)
+void RiftSDevice::ApplyScreen(bool on)
 {
 	uint8_t b[2] = {0x08, (uint8_t)(on ? 1 : 0)};
-	if (hmd_) SetFeature(b, 2);
+	if (hmd_ || hmd_write_) SetFeature(b, 2);
+	screen_lit_ = on;
 	Log("screen %s", on ? "ON" : "OFF");
+}
+
+void RiftSDevice::SetScreen(bool on)
+{
+	if (write_running_) {
+		screen_want_ = on ? 1 : 2;
+		NoteWrite();
+		return;
+	}
+	ApplyScreen(on);
 }
 
 bool RiftSDevice::ReadFirmwareBlock(uint8_t block, std::string &out)
@@ -266,8 +363,20 @@ bool RiftSDevice::LoadCalibration()
 
 void RiftSDevice::Run()
 {
-	auto last_ka = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 	uint8_t buf[256];
+	while (running_) {
+		bool any = false;
+		int n;
+		while ((n = hid_read(hmd_, buf, sizeof(buf))) > 0) { any = true; if (buf[0] == 0x65) HandleImuReport(buf, n); }
+		while ((n = hid_read(status_, buf, sizeof(buf))) > 0) { any = true; if (buf[0] == 0x66) HandleStatusReport(buf, n); }
+
+		if (!any) std::this_thread::sleep_for(std::chrono::microseconds(500));
+	}
+}
+
+void RiftSDevice::WriteLoop()
+{
+	auto last_ka = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 	while (running_) {
 		auto now = std::chrono::steady_clock::now();
 		if (now - last_ka >= std::chrono::seconds(1)) {
@@ -283,7 +392,17 @@ void RiftSDevice::Run()
 			SendCameraReport(true);
 			last_cam_report_ = now;
 		}
-		// recovery requests from the driver's camera watchdog (handled here: this thread owns the HID handle)
+		PollProx();
+		int screen = screen_req_.exchange(0);
+		if (!screen) screen = screen_want_.exchange(0);
+		if (screen) ApplyScreen(screen == 1);
+		// The proximity sensor drops out for a moment, and sometimes for seconds, while the
+		// headset is still on and moving. Blanking then hitches the image. Turn the panels
+		// off only after the sensor says off and the headset has been still for a second.
+		if (screen_follows_prox && prox_seen_.load() && !prox_worn_.load() && screen_lit_.load()) {
+			int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+			if (now_us - last_move_us_.load() > 1000000) ApplyScreen(false);
+		}
 		int req = recover_req_.exchange(0);
 		if (req == 1) {
 			Log("camera watchdog: restarting the camera stream");
@@ -295,14 +414,15 @@ void RiftSDevice::Run()
 			EnableHmd(false);
 			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 			EnableHmd(true);
-			if (!screen_follows_prox || prox_) SetScreen(true);
+			int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+			                     std::chrono::steady_clock::now().time_since_epoch()).count();
+			bool moving = now_us - last_move_us_.load() < 1000000;
+			if (!screen_follows_prox || prox_worn_.load() || moving) ApplyScreen(true);
 		}
-		bool any = false;
-		int n;
-		while ((n = hid_read(hmd_, buf, sizeof(buf))) > 0) { any = true; if (buf[0] == 0x65) HandleImuReport(buf, n); }
-		while ((n = hid_read(status_, buf, sizeof(buf))) > 0) { any = true; if (buf[0] == 0x66) HandleStatusReport(buf, n); }
-
-		if (!any) std::this_thread::sleep_for(std::chrono::microseconds(500));
+		std::unique_lock<std::mutex> lk(write_mutex_);
+		write_cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
+			return !running_ || screen_req_.load() || screen_want_.load() || recover_req_.load();
+		});
 	}
 }
 
@@ -310,15 +430,53 @@ void RiftSDevice::HandleStatusReport(const uint8_t *buf, int len)
 {
 	if (len < 2) return;
 	bool p = buf[1] != 0;
+	if (prox_raw_known_.load() && p == prox_raw_.load()) return;
+	prox_raw_since_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
+	                         std::chrono::steady_clock::now().time_since_epoch()).count();
+	prox_raw_ = p;
+	prox_raw_known_ = true;
+	// Accepted state is updated on the write thread, after the raw reading holds.
+	NoteWrite();
+}
+
+void RiftSDevice::PollProx()
+{
+	if (!prox_raw_known_.load()) return;
+	const bool raw = prox_raw_.load();
+	if (prox_known_ && raw == prox_) return;
+	// The first reading is the headset's state at startup.
+	if (!prox_known_) {
+		AcceptProx(raw);
+		return;
+	}
+	const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+	                           std::chrono::steady_clock::now().time_since_epoch()).count();
+	// Put-back chatter held "worn" for about 100-500 ms between "not worn" gaps.
+	// 400 ms rejects those pulses. A real take-off stays off; 800 ms ignores the
+	// short dropouts and still blanks soon after the headset is set down.
+	const int64_t need_us = raw ? 400000 : 800000;
+	if (now_us - prox_raw_since_us_.load() < need_us) return;
+	AcceptProx(raw);
+}
+
+void RiftSDevice::AcceptProx(bool p)
+{
 	if (prox_known_ && p == prox_) return;
 	prox_ = p;
 	prox_known_ = true;
+	prox_worn_ = p;
+	prox_seen_ = true;
 	Log("proximity: %s", p ? "worn" : "not worn");
 	{
 		std::lock_guard<std::mutex> l(mutex_);
 		state_.worn = p;
 	}
-	if (screen_follows_prox) SetScreen(p);
+	// Turn the panels back on once worn has held. A "not worn" reading does not
+	// blank them here; WriteLoop does that only once the headset is still.
+	if (screen_follows_prox && p) {
+		screen_want_ = 1;
+		NoteWrite();
+	}
 }
 
 void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
@@ -382,7 +540,7 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 			last_dev_us_ = t_us;
 			if (imu_fn_) {
 				float af[3] = {(float)a.x, (float)a.y, (float)a.z};
-				float gf[3] = {(float)gm.x, (float)gm.y, (float)gm.z};
+				float gf[3] = {(float)(gm.x - gyro_bias_.x), (float)(gm.y - gyro_bias_.y), (float)(gm.z - gyro_bias_.z)};
 				imu_fn_(t_us * 1000, af, gf);
 			}
 		}
@@ -400,6 +558,10 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 
 		Vec3 g{gm.x - gyro_bias_.x, gm.y - gyro_bias_.y, gm.z - gyro_bias_.z};
 		double glen = Len(g);
+		if (glen > 0.08) {
+			last_move_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
+			                    std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
 		bool accel_ok = std::fabs(alen - kGravity) < 1.0;
 		stat_alen_ += alen; stat_n_++; if (accel_ok) stat_ok_++;
 		{
@@ -427,6 +589,12 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 			if (still_time_ > 1.0) {
 				const double k = 0.0005;
 				gyro_bias_.x += k * g.x; gyro_bias_.y += k * g.y; gyro_bias_.z += k * g.z;
+				bias_dirty_ = true;
+				bias_still_since_save_ += dt;
+				if (bias_still_since_save_ > 5.0) {
+					SaveGyroBias();
+					bias_still_since_save_ = 0;
+				}
 			}
 		} else {
 			still_time_ = 0;
@@ -497,6 +665,7 @@ void RiftSDevice::HandleImuReport(const uint8_t *buf, int len)
 				q_ = Normalize(Mul(dq, q_));
 				corr_total_ = Normalize(Mul(dq, corr_total_));
 			}
+			if (pending_bias_.x != 0 || pending_bias_.y != 0 || pending_bias_.z != 0) bias_dirty_ = true;
 			gyro_bias_.x += pending_bias_.x; gyro_bias_.y += pending_bias_.y; gyro_bias_.z += pending_bias_.z;
 			pending_rot_ = {}; pending_bias_ = {};
 			pending_ = false;
@@ -637,7 +806,7 @@ size_t RiftSDevice::HistAfter(int64_t after_us, ImuStep *out, size_t max)
 	size_t n = k < max ? k : max, o = 0;
 	for (size_t i = 0; i < n; i++) {
 		const Hist &h = hist_[(newest - (k - 1) + i) % kHist];
-		out[o++] = {h.t_us, h.q, h.acc_w};
+		out[o++] = {h.t_us, h.q, h.acc_w, h.w_w};
 	}
 	return o;
 }

@@ -1,8 +1,8 @@
-// Head position filter: a small Kalman filter for the IMU point of the headset.
+// Head position filter: a small Kalman filter for the motion sensor.
 //
 // State (world frame, y up): position p, velocity v, and the accelerometer bias b (IMU frame).
-// It is driven by every IMU sample (gravity-free world acceleration, ~1 kHz) and corrected by
-// camera-tracking (Basalt) positions, which arrive ~50-70 ms after the moment they describe.
+// It is driven by every IMU sample (gravity-free world acceleration of that point, ~1 kHz) and
+// corrected by camera-tracking (Basalt) positions, which arrive ~50-70 ms after the moment they describe.
 // The driver keeps a short history of filter states so a late camera position is applied at
 // the moment it belongs to and the samples after it are replayed (see driver_main.cpp).
 //
@@ -74,14 +74,19 @@ struct HeadKF {
 		std::memcpy(P, N, sizeof(P));
 	}
 
-	// position measurement z (m) with standard deviation sig (m). Returns the innovation length.
-	double UpdatePos(const double z[3], double sig)
+	// Position measurement z (m). sig_across is the standard deviation perpendicular to axis,
+	// sig_along the standard deviation along it (the cameras' look: range is the noisy part).
+	// Returns the innovation length.
+	double UpdatePos(const double z[3], double sig_across, const double axis[3], double sig_along)
 	{
 		double y[3] = {z[0] - x[0], z[1] - x[1], z[2] - x[2]};
-		// S = P[0:3,0:3] + sig^2 I
+		const double s2 = sig_across * sig_across;
+		const double extra = sig_along * sig_along - s2;
+		// S = P[0:3,0:3] + sig_across^2 I + (sig_along^2 - sig_across^2) axis axis^T
 		double S[9];
 		for (int i = 0; i < 3; i++)
-			for (int j = 0; j < 3; j++) S[i * 3 + j] = P[i * 9 + j] + (i == j ? sig * sig : 0);
+			for (int j = 0; j < 3; j++)
+				S[i * 3 + j] = P[i * 9 + j] + (i == j ? s2 : 0) + extra * axis[i] * axis[j];
 		double Si[9];
 		if (!Inv3(S, Si)) return std::sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
 		// K = P[:,0:3] Si   (9x3)
@@ -102,6 +107,36 @@ struct HeadKF {
 		for (int i = 0; i < 9; i++)
 			for (int j = 0; j < 9; j++) P[i * 9 + j] = 0.5 * (N[i * 9 + j] + N[j * 9 + i]);
 		return std::sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+	}
+
+	// Velocity measurement z (m/s), standard deviation sig (m/s). A zero measurement while the
+	// headset is still takes leftover speed out and lets the accelerometer bias be learned,
+	// including on the axis the cameras are not using for position.
+	void UpdateVel(const double z[3], double sig)
+	{
+		if (!ok) return;
+		double y[3] = {z[0] - x[3], z[1] - x[4], z[2] - x[5]};
+		double S[9];
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				S[i * 3 + j] = P[(3 + i) * 9 + (3 + j)] + (i == j ? sig * sig : 0);
+		double Si[9];
+		if (!Inv3(S, Si)) return;
+		double K[27];
+		for (int i = 0; i < 9; i++)
+			for (int j = 0; j < 3; j++) {
+				double s = 0;
+				for (int k = 0; k < 3; k++) s += P[i * 9 + 3 + k] * Si[k * 3 + j];
+				K[i * 3 + j] = s;
+			}
+		for (int i = 0; i < 9; i++) x[i] += K[i * 3] * y[0] + K[i * 3 + 1] * y[1] + K[i * 3 + 2] * y[2];
+		// H picks velocity: P -= K * P[3:6, :]
+		double N[81];
+		for (int i = 0; i < 9; i++)
+			for (int j = 0; j < 9; j++)
+				N[i * 9 + j] = P[i * 9 + j] - (K[i * 3] * P[3 * 9 + j] + K[i * 3 + 1] * P[4 * 9 + j] + K[i * 3 + 2] * P[5 * 9 + j]);
+		for (int i = 0; i < 9; i++)
+			for (int j = 0; j < 9; j++) P[i * 9 + j] = 0.5 * (N[i * 9 + j] + N[j * 9 + i]);
 	}
 
 	static void Mul(const double *A, const double *B, double *C) // C = A B (9x9)

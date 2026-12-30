@@ -11,6 +11,7 @@
 #include <atomic>
 #include <vector>
 
+#include "rest_detect.h"
 #include "rift_s_device.h"
 
 struct hid_device_;
@@ -83,7 +84,7 @@ private:
 		int64_t host_off = 0;        // host_us = dev_us + host_off
 		bool host_off_ok = false;
 		Vec3 ip, iv;
-		double still_t = 0;
+		RestDetector rest;
 		Vec3 gyro_bias, acc_bias;
 		Vec3 acc_scale{1, 1, 1};
 		bool acc_cal_ok = false;

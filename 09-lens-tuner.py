@@ -13,12 +13,15 @@ Changes apply within ~0.3 s and are saved as you go (driver\\deoculus\\tuning.js
                       groups see it: the spots used to calibrate the cameras against each other.
   Passthrough (F8)  - shows the front cameras on a panel in the headset (needs: py -m pip install openvr pillow).
                       "Lights only" (F9) shows the short-exposure controller frames: only lights and LEDs.
+  Tracking visualizer - desktop view of those same head-tracking frames, with the points the
+                      tracker is using drawn on them. Button at the bottom of this window.
+                      Needs a driver rebuild and a SteamVR restart the first time.
 
 Earlier experiments (map flips, scan-out, gravity strength, display tilt, eye offset)
 are no longer shown; they are held at their neutral values.
 """
 import ctypes, json, math, mmap, os, struct, threading, time, tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 
 # ---------------- passthrough: the front cameras on a panel in the headset ----------------
 # The driver copies the front-left and front-right views into the shared memory
@@ -28,6 +31,60 @@ PT_NAME, PT_HDR, PT_W, PT_H = "deoculus_passthrough", 64, 640, 480
 PT_SIZE = PT_HDR + 2 * PT_W * PT_H
 PT_PITCH = math.radians(20)  # the front cameras look ~20 degrees down; place the panel the same way
 PT_DIST, PT_WIDTH = 1.0, 1.6  # metres
+
+# Tracking visualizer. The driver publishes "deoculus_trackvis" (see SlamTracker in slam_tracker.cpp).
+# Header is 64 bytes, then two 640x480 images as the tracker sees them, then 256 points per camera
+# (float u, float v, float inverse depth). TV_SIZE must stay 620608.
+TV_NAME, TV_MAGIC = "deoculus_trackvis", 0x56544F44  # 'DOTV'
+TV_W, TV_H, TV_HDR, TV_MAX = 640, 480, 64, 256
+TV_FEAT = TV_HDR + 2 * TV_W * TV_H
+TV_SIZE = TV_FEAT + 2 * TV_MAX * 12
+assert TV_SIZE == 620608
+
+def track_color(inv):
+    """Yellow when the point is close, blue when it is far. inv is inverse depth (1/metres)."""
+    if not math.isfinite(inv) or inv <= 0.05:
+        return (170, 170, 170)
+    t = (inv - 0.25) / (2.0 - 0.25)  # 0 at about 4 m, 1 at about 0.5 m
+    if t < 0:
+        t = 0.0
+    elif t > 1:
+        t = 1.0
+    return (int(255 * t), int(70 + 160 * t), int(255 * (1 - t)))
+
+def sensor_to_view(u, v, width=TV_W):
+    """Sensor pixel to the upright view. The cameras are mounted on their side; this matches
+    passthrough's 90-degree counter-clockwise turn: (u, v) -> (v, width - 1 - u)."""
+    return int(round(v)), int(round((width - 1) - u))
+
+def render_track_image(gray, points, width=TV_W, height=TV_H):
+    """Upright camera image with one dot per tracked point. Returns image, drawn count, median metres."""
+    from PIL import Image, ImageDraw
+    rot90 = getattr(getattr(Image, "Transpose", Image), "ROTATE_90")
+    im = Image.frombuffer("L", (width, height), gray, "raw", "L", 0, 1)
+    im = im.transpose(rot90).convert("RGB")
+    draw = ImageDraw.Draw(im)
+    drawn = 0
+    depths = []
+    view_w, view_h = height, width  # 90 deg CCW swaps the sides
+    for u, v, inv in points:
+        if not (math.isfinite(u) and math.isfinite(v) and math.isfinite(inv)):
+            continue
+        if u < -5 or v < -5 or u >= width + 5 or v >= height + 5:
+            continue
+        x, y = sensor_to_view(u, v, width)
+        if x < 0 or y < 0 or x >= view_w or y >= view_h:
+            continue
+        r = 4
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=track_color(inv), outline=(0, 0, 0))
+        drawn += 1
+        if inv > 0.05:
+            depths.append(1.0 / inv)
+    med = None
+    if depths:
+        depths.sort()
+        med = depths[len(depths) // 2]
+    return im, drawn, med
 
 # One SteamVR connection shared by the in-headset panels (opened by the first, closed by the last)
 _vr_lock = threading.Lock()
@@ -170,7 +227,9 @@ class Passthrough:
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "driver", "deoculus", "tuning.json")
 DEFAULTS = {"ipd_mm": 63.5, "map_scale": 1.0, "map_k1": 0.0, "map_k2": 0.0, "map_shift_y": 0.0, "map_shift_nasal": 0.0, "map_center": 0.0, "prediction_scale": 1.0, "gyro_gain": 1.0, "slam_position": 1,
-            "neck_forward_m": 0.0, "neck_up_m": 0.0, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 0, "controller_dots": 1, "light_correction": 0, "eye_forward_m": 0.0, "max_motion_blur_px": 0, "pose_extra_ms": 0, "angular_accel": 1, "slam_orientation": 1, "head_filter": 1, "head_filter_accel_noise": 0.1, "head_filter_camera_noise_mm": 3.0, "camera_time_offset_ms": 0}
+            "neck_forward_m": 0.08, "neck_up_m": 0.10, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 0, "controller_dots": 1, "light_correction": 0, "eye_forward_m": 0.0, "max_motion_blur_px": 0, "pose_extra_ms": 0, "angular_accel": 1, "slam_orientation": 1, "head_filter": 1, "head_filter_accel_noise": 0.1, "head_filter_camera_noise_mm": 3.0, "head_filter_look_noise_mm": 25.0, "camera_time_offset_ms": 0,
+            "ctrl_left_rot_x_deg": 0.0, "ctrl_left_rot_y_deg": 0.0, "ctrl_left_rot_z_deg": 0.0,
+            "ctrl_right_rot_x_deg": 0.0, "ctrl_right_rot_y_deg": 0.0, "ctrl_right_rot_z_deg": 0.0}
 # Sliders by page: (page, [(key, label, min, max, resolution), ...])
 PAGES = [
     ("Head rotation", [
@@ -184,11 +243,12 @@ PAGES = [
         ("slam_position", "Camera position tracking (1 = on, 0 = off: rotation only)", 0, 1, 1),
         ("head_filter", "Position filter (1 = Kalman filter, 0 = old bridge + glide, for A/B tests)", 0, 1, 1),
         ("head_filter_accel_noise", "Filter: doubt the accelerometer (higher = follows the cameras more)", 0.02, 1.0, 0.01),
-        ("head_filter_camera_noise_mm", "Filter: doubt camera positions, mm (higher = smoother, leans on the IMU)", 1.0, 20.0, 0.5),
+        ("head_filter_camera_noise_mm", "Filter: doubt camera positions across the view, mm (higher = smoother, leans on the IMU)", 1.0, 20.0, 0.5),
+        ("head_filter_look_noise_mm", "Filter: doubt forward camera distance while moving, mm (still ignores it)", 5.0, 80.0, 1.0),
         ("eye_forward_m", "Eyes in front of headset origin (m) - camera tracking on (- = further back)", -0.08, 0.08, 0.005),
         ("light_correction", "Drift correction from room lights (0 = off - default, it made the position bounce; 1 = on)", 0, 1, 1),
-        ("neck_forward_m", "Neck model, camera tracking off: eyes in front of pivot (m)", 0.0, 0.20, 0.005),
-        ("neck_up_m", "Neck model, camera tracking off: eyes above pivot (m)", 0.0, 0.20, 0.005),
+        ("neck_forward_m", "Neck pivot: eyes in front of it (m). A turn rotates about this point", 0.0, 0.20, 0.005),
+        ("neck_up_m", "Neck pivot: eyes above it (m). A turn rotates about this point", 0.0, 0.20, 0.005),
     ]),
     ("Head cameras", [
         ("slam_mid_exposure", "Frame time (0 = timestamp as is - correct; 1 = old: + half the exposure)", 0, 1, 1),
@@ -343,6 +403,194 @@ class StatusPanel:
             if self.msg.startswith("Overlap panel on"):
                 self.msg = "Overlap panel off"
 
+class TrackVisualizer:
+    """Desktop window: both front cameras, with the pose's points drawn on the matching frame."""
+
+    def __init__(self, root):
+        self.root = root
+        self.win = None
+        self.mm = None
+        self.after_id = None
+        self.photos = [None, None]
+        self.last_seq = -1
+        self.seen = False
+        self.ImageTk = None
+
+    def open(self):
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    self.win.deiconify()
+                    self.win.lift()
+                    return
+            except tk.TclError:
+                self.win = None
+        try:
+            from PIL import Image, ImageTk
+        except ImportError:
+            messagebox.showinfo("Tracking visualizer", "This view needs Pillow:\n\npy -m pip install pillow")
+            return
+        self.ImageTk = ImageTk
+        ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_uint64
+        self.win = tk.Toplevel(self.root)
+        self.win.title("Tracking visualizer")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.status = ttk.Label(self.win, text="Connecting…", wraplength=980)
+        self.status.pack(anchor="w", padx=8, pady=(8, 0))
+        pics = ttk.Frame(self.win)
+        pics.pack(padx=8, pady=8)
+        self.labels = []
+        self.counts = []
+        blank = Image.new("RGB", (TV_H, TV_W), (24, 24, 24))
+        for col, name in enumerate(("Front left", "Front right")):
+            box = ttk.Frame(pics)
+            box.grid(row=0, column=col, padx=6)
+            ttk.Label(box, text=name).pack()
+            lbl = ttk.Label(box)
+            lbl.pack()
+            cnt = ttk.Label(box, text="")
+            cnt.pack()
+            photo = ImageTk.PhotoImage(blank, master=self.win)
+            lbl.configure(image=photo)
+            self.photos[col] = photo
+            self.labels.append(lbl)
+            self.counts.append(cnt)
+        ttk.Label(
+            self.win, wraplength=980,
+            text="Head-tracking cameras, turned upright. These are the frames position tracking uses. "
+                 "Each dot is a point the tracker is using for the pose. "
+                 "Yellow is close (about 0.5 m). Blue is far (about 4 m).",
+        ).pack(anchor="w", padx=8, pady=(0, 8))
+        try:
+            self.win.geometry("+%d+%d" % (self.root.winfo_rootx() + 24, self.root.winfo_rooty() + 24))
+        except tk.TclError:
+            pass
+        self.last_seq = -1
+        self.seen = False
+        self.tick()
+
+    def close(self):
+        win, self.win = self.win, None
+        if self.after_id is not None and win is not None:
+            try:
+                win.after_cancel(self.after_id)
+            except tk.TclError:
+                pass
+        self.after_id = None
+        try:
+            self._beat(False)
+        except Exception:
+            pass
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+        if self.mm is not None:
+            try:
+                self.mm.close()
+            except Exception:
+                pass
+            self.mm = None
+
+    def tick(self):
+        if self.win is None:
+            return
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            self._beat(True)
+            self._draw()
+        except Exception as e:
+            try:
+                self.status.config(text="Tracking visualizer: %s" % e)
+            except tk.TclError:
+                return
+        if self.win is not None:
+            self.after_id = self.win.after(80, self.tick)
+
+    def _ensure(self):
+        if self.mm is not None:
+            return True
+        try:
+            self.mm = mmap.mmap(-1, TV_SIZE, tagname=TV_NAME)
+            return True
+        except Exception as e:
+            self.status.config(text="Could not open the tracking view (%s)." % e)
+            return False
+
+    def _beat(self, alive):
+        if self.mm is None and alive:
+            if not self._ensure():
+                return
+        if self.mm is None:
+            return
+        val = ctypes.windll.kernel32.GetTickCount64() if alive else 0
+        struct.pack_into("<Q", self.mm, 40, int(val))
+
+    def _snapshot(self):
+        mm = self.mm
+        for _ in range(4):
+            seq = struct.unpack_from("<I", mm, 8)[0]
+            if seq == 0 or seq & 1:
+                if seq == 0:
+                    return None
+                continue
+            hdr = bytes(mm[:TV_HDR])
+            imgs = bytes(mm[TV_HDR:TV_FEAT])
+            feats = bytes(mm[TV_FEAT:TV_SIZE])
+            if struct.unpack_from("<I", mm, 8)[0] == seq:
+                return hdr, imgs, feats, seq
+        return None
+
+    def _draw(self):
+        if self.mm is None:
+            return
+        snap = self._snapshot()
+        if snap is None:
+            if not self.seen:
+                magic = struct.unpack_from("<I", self.mm, 0)[0]
+                if magic != TV_MAGIC:
+                    self.status.config(text="Waiting for the driver. Rebuild it and restart SteamVR.")
+                else:
+                    self.status.config(text="Waiting for the first tracked frame.")
+            return
+        hdr, imgs, feats, seq = snap
+        if seq == self.last_seq:
+            return
+        self.last_seq = seq
+        self.seen = True
+        magic, _ver, _seq, w, h, _cams = struct.unpack_from("<IIIIII", hdr, 0)
+        _t_ns, n0, n1 = struct.unpack_from("<qII", hdr, 24)
+        flags = struct.unpack_from("<I", hdr, 48)[0]
+        if magic != TV_MAGIC or w != TV_W or h != TV_H:
+            self.status.config(text="Waiting for the driver. Rebuild it and restart SteamVR.")
+            return
+        drawn_n = []
+        for c, nfeat in enumerate((n0, n1)):
+            n = nfeat if nfeat < TV_MAX else TV_MAX
+            pts = []
+            if n:
+                raw = struct.unpack_from("<%df" % (n * 3), feats, c * TV_MAX * 12)
+                pts = list(zip(raw[0::3], raw[1::3], raw[2::3]))
+            im, drawn, med = render_track_image(imgs[c * TV_W * TV_H:(c + 1) * TV_W * TV_H], pts)
+            photo = self.ImageTk.PhotoImage(im, master=self.win)
+            self.photos[c] = photo
+            self.labels[c].configure(image=photo)
+            self.counts[c].config(text="%d points" % drawn if med is None else "%d points, about %.1f m" % (drawn, med))
+            drawn_n.append(drawn)
+        if not (flags & 1):
+            self.status.config(text="Image is live. This driver is not sending tracked points.")
+        elif drawn_n[0] + drawn_n[1] == 0:
+            self.status.config(text="Image is live. No points on this frame yet.")
+        else:
+            self.status.config(text="Front left %d points, front right %d. Yellow is close, blue is far."
+                               % (drawn_n[0], drawn_n[1]))
+
+
 def load():
     try:
         with open(PATH, encoding="utf-8") as f:
@@ -388,6 +636,10 @@ class App:
                 s.bind("<Left>", lambda e, f=step: f(e, d=-1))
                 s.bind("<Down>", lambda e, f=step: f(e, d=-1))
                 self.vars[key] = var
+            if page == "Controllers":
+                ttk.Button(pg, text="Controller rotation...", command=self.open_ctrl_rot).grid(
+                    row=len(items), column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.ctrl_rot_win = None
         btns = ttk.Frame(frm)
         btns.grid(row=1, column=0, columnspan=2, pady=(10, 0), sticky="w")
         ttk.Button(btns, text="Reset to defaults", command=self.reset).pack(side="left")
@@ -409,9 +661,55 @@ class App:
         root.bind("<F9>", lambda _e: (self.pt_lights.set(not self.pt_lights.get()), self.pt_options()))
         self.pt_msg = ""
         self.poll_pt()
+        self.track = TrackVisualizer(root)
+        track_row = ttk.Frame(frm)
+        track_row.grid(row=2, column=0, columnspan=2, pady=(8, 0), sticky="w")
+        ttk.Button(track_row, text="Open tracking visualizer", command=self.track.open).pack(side="left")
         self.status = ttk.Label(frm, text=f"Writing {PATH}")
-        self.status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.status.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.save()  # writes the retired experiments back to neutral straight away
+
+    def open_ctrl_rot(self):
+        if self.ctrl_rot_win is not None and self.ctrl_rot_win.winfo_exists():
+            self.ctrl_rot_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Controller rotation")
+        self.ctrl_rot_win = win
+        rows = [
+            ("Left", [("ctrl_left_rot_x_deg", "X"), ("ctrl_left_rot_y_deg", "Y"), ("ctrl_left_rot_z_deg", "Z")]),
+            ("Right", [("ctrl_right_rot_x_deg", "X"), ("ctrl_right_rot_y_deg", "Y"), ("ctrl_right_rot_z_deg", "Z")]),
+        ]
+        r = 0
+        for title, axes in rows:
+            ttk.Label(win, text=title).grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 0))
+            r += 1
+            for key, axis in axes:
+                ttk.Label(win, text="%s  (− left, + right, 0 = now)" % axis).grid(row=r, column=0, sticky="w", padx=(10, 8))
+                var = tk.DoubleVar(value=self.vals.get(key, 0.0))
+                s = tk.Scale(win, from_=-180, to=180, resolution=0.5, orient="horizontal", length=360,
+                             variable=var, command=lambda _v, k=key: self.changed(k))
+                s.grid(row=r, column=1, sticky="we", padx=(0, 10))
+                s.bind("<Button-1>", lambda e, w=s: w.focus_set(), add="+")
+                def step(e, w=s, v=var, k=key, d=1):
+                    v.set(round(min(180, max(-180, v.get() + d * 0.5)), 6))
+                    self.changed(k)
+                    return "break"
+                s.bind("<Right>", step)
+                s.bind("<Up>", step)
+                s.bind("<Left>", lambda e, f=step: f(e, d=-1))
+                s.bind("<Down>", lambda e, f=step: f(e, d=-1))
+                self.vars[key] = var
+                r += 1
+        ttk.Button(win, text="Zero both controllers", command=self.zero_ctrl_rot).grid(
+            row=r, column=0, columnspan=2, sticky="w", padx=10, pady=10)
+
+    def zero_ctrl_rot(self):
+        for key in ("ctrl_left_rot_x_deg", "ctrl_left_rot_y_deg", "ctrl_left_rot_z_deg",
+                    "ctrl_right_rot_x_deg", "ctrl_right_rot_y_deg", "ctrl_right_rot_z_deg"):
+            if key in self.vars:
+                self.vars[key].set(0.0)
+        self.save()
 
     def changed(self, _key):
         if self.pending:
@@ -428,6 +726,11 @@ class App:
         out = {k: v for k, v in self.vals.items() if k not in DEFAULTS}
         out.update(FIXED)
         out.update({k: round(v.get(), 5) for k, v in self.vars.items()})
+        # Rotation sliders live in the popup, so they are not in self.vars until it opens.
+        for k in ("ctrl_left_rot_x_deg", "ctrl_left_rot_y_deg", "ctrl_left_rot_z_deg",
+                  "ctrl_right_rot_x_deg", "ctrl_right_rot_y_deg", "ctrl_right_rot_z_deg"):
+            if k not in self.vars:
+                out[k] = round(float(self.vals.get(k, 0.0)), 5)
         tmp = PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=2)

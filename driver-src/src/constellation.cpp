@@ -1,4 +1,6 @@
 #include "constellation.h"
+#include "vk_blob.h"
+#include "cam_timing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -206,8 +208,54 @@ ConstellationTracker::Blob ConstellationTracker::MakeBlob(double u, double v, in
 
 void ConstellationTracker::FindBlobs(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5])
 {
+	CamSpan blob_total(kBlobTotal);
 	blobs_.clear();
 	big_.clear();
+	if (cams_.size() == 5 && width >= 5 * 640 && height >= 520) {
+		std::vector<uint32_t> packed(5 * 640 * 480);
+		bool crops_ok = true;
+		const int64_t t_crop = CamNowUs();
+		for (int ci = 0; ci < 5; ci++) {
+			int x0 = cams_[ci].fw_id * 640;
+			if (x0 + 640 > width) { crops_ok = false; break; }
+			for (int y = 0; y < 480; y++) {
+				const uint8_t *row = img + (size_t)(40 + y) * stride + x0;
+				uint32_t *dst = packed.data() + ((size_t)ci * 480 + y) * 640;
+				for (int x = 0; x < 640; x++) dst[x] = row[x];
+			}
+		}
+		CamTimes().Add(kBlobCrop, CamNowUs() - t_crop);
+		std::vector<VkBlobHit> hits;
+		std::vector<VkCoreHit> cores;
+		if (crops_ok && VkFindBlobs(packed.data(), 5, cent_grow, 100, (int)cent_sub, hits, cores)) {
+			static bool logged = false;
+			if (!logged) { Log("blob scan and core split on Vulkan compute queue 0"); logged = true; }
+			const int64_t t_split = CamNowUs();
+			for (const VkBlobHit &hit : hits) {
+				if (hit.cam < 0 || hit.cam >= 5 || hit.sw <= 0) continue;
+				if (hit.n > 60 && hit.peak >= 200) {
+					int led_cores = 0;
+					for (const VkCoreHit &cr : cores)
+						if (cr.blob_label == hit.label && cr.n >= 2 && cr.n <= 400) led_cores++;
+					if (led_cores >= 2 || (hit.n > 150 && led_cores >= 1)) {
+						for (const VkCoreHit &cr : cores) {
+							if (cr.blob_label != hit.label || cr.n < 2 || cr.sw <= 0) continue;
+							Blob b = MakeBlob((double)cr.sx / cr.sw, (double)cr.sy / cr.sw, hit.cam, cr.n);
+							if (cr.n > 400) big_.push_back(b);
+							else blobs_.push_back(b);
+						}
+						continue;
+					}
+				}
+				Blob b = MakeBlob((double)hit.sx / hit.sw, (double)hit.sy / hit.sw, hit.cam, hit.n);
+				if (hit.n > 150) big_.push_back(b);
+				else blobs_.push_back(b);
+			}
+			CamTimes().Add(kBlobSplit, CamNowUs() - t_split);
+			return;
+		}
+	}
+	CamSpan cpu_scan(kBlobCpu);
 	std::vector<uint8_t> seen(640 * 480);
 	std::vector<int> stack, pix;
 	core_id.assign(640 * 480, -2);
@@ -620,6 +668,7 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 	if (cams_.size() != 5) return;
 	frames++;
 	FindBlobs(img, width, height, stride, exposure);
+	const int64_t t_track = CamNowUs();
 	blobs_seen += blobs_.size();
 	for (auto &b : blobs_) blob_per_cam[b.cam]++;
 	std::vector<char> used(blobs_.size(), 0);
@@ -716,6 +765,8 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 		                 have_pred_R[s] && ok ? angle(r.R_head, pred_R[s]) * 57.3 : -1.0, dt * 1e3, r.t_head.x, r.t_head.y, r.t_head.z);
 		if (ok) { result[s] = r; tracked++; }
 	}
+	CamTimes().Add(kTrack, CamNowUs() - t_track);
+	const int64_t t_acquire = CamNowUs();
 	// 2) find lost controllers: try each group of dots against each missing controller
 	for (int s = 0; s < 2; s++) {
 		if (result[s].valid || !models_[s].n || !ctrl_world[s]) continue;
@@ -792,6 +843,8 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 			}
 		}
 	}
+	CamTimes().Add(kAcquire, CamNowUs() - t_acquire);
+	const int64_t t_rest = CamNowUs();
 	if (debug_side) {
 		for (int s = 0; s < 2; s++) {
 			if (!result[s].valid) continue;
@@ -940,4 +993,5 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 		last_ok_us_[s] = frame_us;
 		world_from_imu_prev_[s] = T(imu_from_world);
 	}
+	CamTimes().Add(kSolveRest, CamNowUs() - t_rest);
 }

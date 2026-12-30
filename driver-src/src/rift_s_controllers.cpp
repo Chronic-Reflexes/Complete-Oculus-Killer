@@ -287,16 +287,49 @@ void RiftSControllers::HandleReportInner(hid_device_ *hmd, const uint8_t *buf, i
 void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], const int16_t rg[3])
 {
 	double dt = 0.002;
+	uint32_t raw_d = 2000;
 	if (c.ts_valid) {
 		uint32_t d = ts - c.ts32;
-		if (d == 0 || d > 2147483648u) return; // repeated sample
+		const bool restarted = d > 2147483648u && c.ts32 - ts >= 1000000u;
+		if (d == 0 || (d > 2147483648u && !restarted)) return; // repeated or late sample
+		if (restarted) {
+			// the controller's clock started over (battery changed). Its samples were dropped as
+			// "older than the last one" for as long as it had been running before.
+			d = 2000;
+			c.host_off_ok = false;
+			c.samples = c.samples > 300 ? 300 : c.samples; // it turned meanwhile: find "down" again quickly
+			Log("%s controller clock restarted - continuing", &c == &ctrl_[kLeft] ? "left" : "right");
+		}
+		raw_d = d;
 		dt = d * 1e-6;
-		if (dt > 0.05) dt = 0.05;
+		if (dt > 0.05) dt = 0.05; // integration only; the clock itself must follow the real gap
 	}
 	c.ts_valid = true;
 	c.ts32 = ts;
 	if (!c.have_config || !c.have_calib) return;
 	c.st.calibrated = true;
+
+	// A sleeping controller stops sending samples. The old clock added at most 50 ms for that
+	// gap and then crept up by 1 us per sample, so after a sleep the controller timestamps
+	// stayed behind the host clock by the whole sleep. Camera frames are on the host clock,
+	// so orientation lookups, the filter, and tracking all lined up with the wrong moment.
+	c.dev_us += (int64_t)raw_d;
+	{
+		const int64_t now = NowUs();
+		const int64_t mapped = c.dev_us + c.host_off;
+		if (!c.host_off_ok || now - mapped > 30000) {
+			if (c.host_off_ok)
+				Log("%s controller clock resynced, was %.1f s behind",
+				    &c == &ctrl_[kLeft] ? "left" : "right", (now - mapped) * 1e-6);
+			c.host_off = now - c.dev_us;
+			c.host_off_ok = true;
+		} else {
+			const int64_t off = now - c.dev_us;
+			if (off < c.host_off) c.host_off = off;
+			else c.host_off += 1;
+		}
+	}
+	const int64_t sample_host = c.dev_us + c.host_off;
 
 	Vec3 g{rg[0] * c.gyro_scale * kPi / 180.0, rg[1] * c.gyro_scale * kPi / 180.0, rg[2] * c.gyro_scale * kPi / 180.0};
 	Vec3 a{ra[0] * c.accel_scale * kG, ra[1] * c.accel_scale * kG, ra[2] * c.accel_scale * kG};
@@ -307,14 +340,14 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 		// factory-calibrated only; delivered after the lock is released (see HandleReport)
 		PendingImu pi;
 		pi.side = &c == &ctrl_[kLeft] ? 0 : 1;
-		pi.t = c.dev_us + (int64_t)(dt * 1e6) + c.host_off;
+		pi.t = sample_host;
 		pi.a[0] = a_fact.x; pi.a[1] = a_fact.y; pi.a[2] = a_fact.z;
 		pi.g[0] = g.x; pi.g[1] = g.y; pi.g[2] = g.z;
 		pend_imu_.push_back(pi);
 	}
 	if (rec_)
 		std::fprintf(rec_, "%d,%lld,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f\n", &c == &ctrl_[kLeft] ? 0 : 1,
-		             (long long)(c.dev_us + (int64_t)(dt * 1e6) + c.host_off), a.x, a.y, a.z, g.x, g.y, g.z);
+		             (long long)sample_host, a.x, a.y, a.z, g.x, g.y, g.z);
 	// accelerometer offset learned by the Kalman filter (SetAccelOffset); zero until it has one
 	a = {a.x - c.acc_bias.x, a.y - c.acc_bias.y, a.z - c.acc_bias.z};
 	c.samples++;
@@ -373,10 +406,9 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 		Vec3 lin{aw.x, aw.y - kG, aw.z};
 		double leak = 1.0 - 1.5 * dt;
 		c.iv = {(c.iv.x + lin.x * dt) * leak, (c.iv.y + lin.y * dt) * leak, (c.iv.z + lin.z * dt) * leak};
-		// held still (no rotation, only gravity): velocity is zero, kill any accumulated drift
-		// (a hand moving at a steady speed also feels "only gravity" for a moment, so this needs
-		// a quarter second of it, with tight limits, before it counts as resting)
-		if (Len(lin) < 0.35 && Len(g) < 0.06) c.still_t += dt; else c.still_t = 0;
+		// lying still (see rest_detect.h): velocity is zero, kill any accumulated drift
+		const double ra3[3] = {a_fact.x, a_fact.y, a_fact.z}, rg3[3] = {g.x, g.y, g.z};
+		c.st.still = c.rest.Add(raw_d * 1e-6, ra3, rg3);
 		// rest diagnostics (logged every 10 s)
 		c.diag_n++; c.diag_lin += Len(lin); c.diag_g += Len(g); if (c.st.still) c.diag_still++;
 		if (c.diag_n >= 5000) {
@@ -388,7 +420,6 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 			if (c.diag_still > c.diag_n / 2) SaveOffsets(c);
 			c.diag_n = c.diag_still = 0; c.diag_lin = c.diag_g = 0;
 		}
-		c.st.still = c.still_t > 0.25;
 		if (c.st.still) c.iv = {c.iv.x * 0.9, c.iv.y * 0.9, c.iv.z * 0.9};
 		double vl = Len(c.iv);
 		if (vl > 6.0) c.iv = {c.iv.x * 6.0 / vl, c.iv.y * 6.0 / vl, c.iv.z * 6.0 / vl};
@@ -399,12 +430,7 @@ void RiftSControllers::HandleImu(Ctrl &c, uint32_t ts, const int16_t ra[3], cons
 			c.ip = {0, 0, 0};
 			for (auto &e : c.hist) e.p = {e.p.x - sh.x, e.p.y - sh.y, e.p.z - sh.z};
 		}
-		// device clock -> host clock (lowest observed delay, creeping up slowly)
-		c.dev_us += (int64_t)(dt * 1e6);
-		int64_t off = NowUs() - c.dev_us;
-		if (!c.host_off_ok || off < c.host_off) { c.host_off = off; c.host_off_ok = true; }
-		else c.host_off += 1;
-		c.hist[c.hist_n++ % 1024] = {c.dev_us + c.host_off, c.ip, c.iv, c.st.orientation};
+		c.hist[c.hist_n++ % 1024] = {sample_host, c.ip, c.iv, c.st.orientation};
 	}
 }
 

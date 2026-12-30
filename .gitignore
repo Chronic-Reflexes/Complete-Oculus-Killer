@@ -35,3 +35,14 @@ driver/deoculus/controllers/*.before-crop-fix
 /tracker-check.csv
 /timing-sweep.csv
 *.npz
+driver/deoculus/gyro_scale.txt
+driver/deoculus/slam/gyro_bias.txt
+driver/deoculus/slam/room_map.bin*
+room-map-test/
+backup-*/
+graphify-out/
+driver/deoculus/slam/pipeline*
+driver/deoculus/slam/sixpos/
+*.csv
+*.obj
+repo-export/

@@ -5,13 +5,18 @@
 // and a live-tunable lens distortion model (tuning.json in the driver folder).
 #include <openvr_driver.h>
 #include "optics.h"
+#include "hidden_area.h"
 #include "rift_s_device.h"
 #include "rift_s_camera.h"
 #include "slam_tracker.h"
 #include "rift_s_controllers.h"
 #include "constellation.h"
+#include "cam_timing.h"
 #include "light_map.h"
 #include "head_kf.h"
+#include "steady.h"
+#include "worn_spot.h"
+#include "room_map_worker.h"
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -23,6 +28,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -84,6 +90,48 @@ static bool ReadFile(const std::string &path, std::string &out)
 	return true;
 }
 
+#if defined(_WIN32)
+static bool FileExistsA(const std::string &path)
+{
+	DWORD a = GetFileAttributesA(path.c_str());
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// SteamVR dashboard tab + in-headset floor setup. Safe to call more than once:
+// the menu process keeps a named mutex and exits if it is already running.
+static void LaunchDeoculusMenu()
+{
+	std::string script = DriverRoot() + "\\deoculus_menu.py";
+	if (!FileExistsA(script)) {
+		Log("[deoculus] menu script missing: %s", script.c_str());
+		return;
+	}
+	const char *pyw = "C:\\Windows\\pyw.exe";
+	if (!FileExistsA(pyw)) {
+		Log("[deoculus] pyw.exe not found; start driver\\deoculus\\deoculus_menu.py yourself");
+		return;
+	}
+	// start /b so the menu is not a child of vrserver. SteamVR treats vrserver
+	// children specially and was shutting the overlay down during startup.
+	std::string cmd = std::string("cmd.exe /c start \"\" /b \"") + pyw + "\" -3 \"" + script + "\"";
+	std::vector<char> buf(cmd.begin(), cmd.end());
+	buf.push_back('\0');
+	STARTUPINFOA si{};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi{};
+	std::string cwd = DriverRoot();
+	BOOL ok = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE,
+	                         CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, cwd.c_str(), &si, &pi);
+	if (!ok) {
+		Log("[deoculus] could not start the SteamVR menu (%lu)", GetLastError());
+		return;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	Log("[deoculus] SteamVR menu started");
+}
+#endif
+
 // defined after RiftSTouch: controller position prediction (world) at a host time
 bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out);
 int64_t TouchTimeOffsetUs(void *touch);
@@ -97,6 +145,8 @@ std::atomic<bool> g_controller_dots{true};
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
+// Extra rotation of the drawn controller, degrees, in the render-model frame. [side][x, y, z].
+std::atomic<double> g_ctrl_rot_deg[2][3]{};
 
 class RiftSHmd : public ITrackedDeviceServerDriver, public IVRDisplayComponent
 {
@@ -138,9 +188,12 @@ public:
 			Log("[deoculus] frustum eye %d: L %.3f R %.3f T %.3f B %.3f (fixed until SteamVR restarts)", e,
 			    frustum_[e][0], frustum_[e][1], frustum_[e][2], frustum_[e][3]);
 
+		SetEnvironmentVariableA("DEOCULUS_REST_HOLD", "0");
 		dev_ = std::make_unique<RiftSDevice>([](const std::string &m) { Log("%s", m.c_str()); },
 		                                     [this](const HeadState &st) { PushPose(st); });
 		dev_->screen_follows_prox = VRSettings()->GetBool(kSection, "screen_follows_prox");
+		CreateDirectoryA((DriverRoot() + "\\slam").c_str(), nullptr);
+		dev_->SetGyroBiasFile(DriverRoot() + "\\slam\\gyro_bias.txt");
 	}
 
 	bool StartUsb()
@@ -156,9 +209,17 @@ public:
 			slam_->SetConsoleLog(DriverRoot() + "\\slam\\basalt-log.txt");
 			slam_cams_ = (uint32_t)cams;
 			if (slam_->Start(DriverRoot(), (uint32_t)cams)) {
-				slam_cur_ = slam_.get();
+				slam_wait_first_ = true; // fed once the headset is calm (see WaitForFirstStart)
 				dev_->SetImuCallback([this](int64_t t_ns, const float a[3], const float g[3]) {
-					if (SlamTracker *s = slam_cur_.load()) s->PushImu(t_ns, a, g);
+					float mean[3] = {a[0], a[1], a[2]};
+					{
+						std::lock_guard<std::mutex> lk(rest_mutex_);
+						steady_.Add(a, g);
+						if (steady_.Full()) steady_.MeanAccel(mean);
+					}
+					// Until Basalt has its first camera frame, give it the 0.3 s average instead of single
+					// samples: it takes "down" from just one of these.
+					if (SlamTracker *s = slam_cur_.load()) s->PushImu(t_ns, s->frames_pushed.load() == 0 ? mean : a, g);
 					TrackRestAccel(a, g);
 					Pipe("imu", t_ns / 1000, {a[0], a[1], a[2], g[0], g[1], g[2]});
 				});
@@ -187,14 +248,30 @@ public:
 			// diagnostics: create the file "dump_frames" in the driver folder to save the next
 			// few camera frames (both exposure types) as .pgm for offline analysis
 			cam_->SetControllerFrameFn([this](const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride) {
-				DumpFrame(m, img, w, h, stride, true);
-				PublishPassthrough(m, img, w, h, stride, true);
+				CamSpan total(kCtrlTotal);
+				{
+					CamSpan dump(kCtrlDump);
+					DumpFrame(m, img, w, h, stride, true);
+				}
+				{
+					CamSpan pass(kCtrlPass);
+					PublishPassthrough(m, img, w, h, stride, true);
+				}
 				OnControllerFrame(m, img, w, h, stride);
 			});
 			if (ctrls_) {
 				leds_ = std::make_unique<ConstellationTracker>([](const std::string &msg) { Log("%s", msg.c_str()); });
 				if (!leds_->LoadCameras(DriverRoot() + "\\slam\\rifts_calib_5.json")) leds_.reset();
 				if (leds_) lights_ = std::make_unique<LightMap>([](const std::string &msg) { Log("%s", msg.c_str()); });
+			}
+			// Room map: recognises the room after the headset was off or SteamVR restarted.
+			room_ = std::make_unique<RoomMapWorker>([](const std::string &m) { Log("%s", m.c_str()); }, DriverRoot() + "\\slam\\room_map.bin");
+			if (room_->Start(DriverRoot() + "\\slam\\rifts_calib_5.json",
+			                 [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); })) {
+				room_->Request(false);
+			} else {
+				Log("[deoculus room] no 5-camera calibration - room map off");
+				room_.reset();
 			}
 			cam_->Start();
 		}
@@ -207,34 +284,142 @@ public:
 	// controllers\\rec_imu.csv and controllers\\rec_fixes.csv.
 	std::atomic<FILE *> rec_fix_{nullptr};
 	std::mutex rec_mutex_;
-	std::atomic<FILE *> rec_head_{nullptr};
+	std::atomic<bool> rec_head_on_{false};
 	// Pipeline recording: every stage of head tracking, one line per value, for following a single
 	// movement from the sensors to SteamVR. Trigger: <driver>\record_pipeline (content = seconds)
 	// -> slam\pipeline.csv. Columns: stage, host_us (steady clock = Python's perf_counter on
 	// Windows), dev_us (headset clock, if any), then the stage's values:
-	//   imu    : accel xyz, gyro xyz (rectified, as fed to Basalt and the fusion)
+	//   imu    : accel xyz, gyro xyz (rectified, learned bias removed, as fed to Basalt and the fusion)
 	//   frame  : camera frame time (headset clock), time given to Basalt, exposure L R
 	//   basalt : position xyz, velocity xyz (IMU point, world), orientation wxyz   [dev_us = its time]
+	//   feat   : landmarks Basalt used on that pose, one count per camera
 	//   kf     : innovation xyz (camera - filter prediction), filter position xyz, velocity xyz
 	//   sent   : position xyz, orientation wxyz, velocity xyz, angular velocity xyz, poseTimeOffset
-	std::atomic<FILE *> pipe_{nullptr};
-	std::mutex pipe_mutex_;
+	// Disk writes run on rec_thread_. The IMU and pose threads only queue a finished line.
+	std::atomic<bool> pipe_on_{false};
 	std::chrono::steady_clock::time_point pipe_until_{};
+	static constexpr int kRecPipe = 0, kRecHead = 1;
+	struct RecLine {
+		char text[512];
+		uint16_t n = 0;
+		uint8_t dest = 0;
+	};
+	std::mutex rec_q_mutex_;
+	std::condition_variable rec_q_cv_;
+	std::deque<RecLine> rec_q_;
+	std::thread rec_thread_;
+	FILE *pipe_file_ = nullptr;
+	FILE *head_file_ = nullptr;
+	bool rec_quit_ = false;
+	bool pipe_close_ = false;
+	bool head_close_ = false;
+	int rec_dropped_ = 0;
+	std::atomic<int> rec_producers_{0};
 	static int64_t HostUs()
 	{
 		return (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
 		           std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
+	void EnsureRecWriter()
+	{
+		if (!rec_thread_.joinable()) rec_thread_ = std::thread([this] { RecWriter(); });
+	}
+	void EnqueueRec(const RecLine &line)
+	{
+		{
+			std::lock_guard<std::mutex> l(rec_q_mutex_);
+			if (rec_q_.size() >= 20000) {
+				if (rec_dropped_++ % 500 == 0)
+					Log("[deoculus] recording queue full, dropped %d lines", rec_dropped_);
+				return;
+			}
+			rec_q_.push_back(line);
+		}
+		rec_q_cv_.notify_one();
+	}
+	void RecWriter()
+	{
+		for (;;) {
+			RecLine line;
+			bool have = false;
+			FILE *out = nullptr;
+			FILE *close_pipe = nullptr, *close_head = nullptr;
+			{
+				std::unique_lock<std::mutex> l(rec_q_mutex_);
+				rec_q_cv_.wait(l, [this] {
+					return rec_quit_ || !rec_q_.empty() || pipe_close_ || head_close_;
+				});
+				if (!rec_q_.empty()) {
+					line = rec_q_.front();
+					rec_q_.pop_front();
+					have = true;
+					out = line.dest == kRecHead ? head_file_ : pipe_file_;
+				} else if (rec_producers_.load() == 0) {
+					if (pipe_close_) {
+						close_pipe = pipe_file_;
+						pipe_file_ = nullptr;
+					}
+					if (head_close_) {
+						close_head = head_file_;
+						head_file_ = nullptr;
+					}
+					if (rec_quit_ && !close_pipe && !close_head && !pipe_close_ && !head_close_) return;
+				} else {
+					rec_q_cv_.wait_for(l, std::chrono::milliseconds(1));
+					continue;
+				}
+			}
+			if (have) {
+				if (out) {
+					std::fwrite(line.text, 1, line.n, out);
+					std::fputc('\n', out);
+				}
+				continue;
+			}
+			if (close_pipe) std::fclose(close_pipe);
+			if (close_head) std::fclose(close_head);
+			if (close_pipe || close_head) {
+				std::lock_guard<std::mutex> l(rec_q_mutex_);
+				if (close_pipe) pipe_close_ = false;
+				if (close_head) head_close_ = false;
+			}
+		}
+	}
+	void StopRecWriter()
+	{
+		pipe_on_ = false;
+		rec_head_on_ = false;
+		{
+			std::lock_guard<std::mutex> l(rec_q_mutex_);
+			rec_quit_ = true;
+			pipe_close_ = true;
+			head_close_ = true;
+		}
+		rec_q_cv_.notify_all();
+		if (rec_thread_.joinable()) rec_thread_.join();
+	}
 	void Pipe(const char *stage, int64_t dev_us, std::initializer_list<double> vals)
 	{
-		if (!pipe_.load()) return;
-		char buf[512];
-		int n = std::snprintf(buf, sizeof(buf), "%s,%lld,%lld", stage, (long long)HostUs(), (long long)dev_us);
-		for (double v : vals) n += std::snprintf(buf + n, sizeof(buf) - n, ",%.6g", v);
-		std::lock_guard<std::mutex> lk(pipe_mutex_);
-		if (FILE *f = pipe_.load()) { std::fputs(buf, f); std::fputc('\n', f); }
+		if (!pipe_on_.load(std::memory_order_acquire)) return;
+		rec_producers_.fetch_add(1);
+		if (!pipe_on_.load(std::memory_order_acquire)) {
+			rec_producers_.fetch_sub(1);
+			return;
+		}
+		RecLine line;
+		line.dest = kRecPipe;
+		int n = std::snprintf(line.text, sizeof(line.text), "%s,%lld,%lld", stage, (long long)HostUs(), (long long)dev_us);
+		for (double v : vals) {
+			if (n < 0 || n >= (int)sizeof(line.text) - 1) break;
+			n += std::snprintf(line.text + n, sizeof(line.text) - n, ",%.6g", v);
+		}
+		if (n > 0) {
+			if (n >= (int)sizeof(line.text)) n = (int)sizeof(line.text) - 1;
+			line.n = (uint16_t)n;
+			EnqueueRec(line);
+		}
+		rec_producers_.fetch_sub(1);
 	}
-	std::mutex rec_head_mutex_;
 	std::chrono::steady_clock::time_point rec_head_until_{};
 	std::chrono::steady_clock::time_point rec_check_{}, rec_until_{};
 	void RecordingCheck()
@@ -247,23 +432,34 @@ public:
 			rec_fix_ = nullptr;
 			Log("[deoculus] controller recording done");
 		}
-		if (rec_head_ && now > rec_head_until_) {
-			std::lock_guard<std::mutex> rl(rec_head_mutex_);
-			std::fclose(rec_head_.load());
-			rec_head_ = nullptr;
+		if (rec_head_on_ && now > rec_head_until_) {
+			rec_head_on_ = false;
+			{
+				std::lock_guard<std::mutex> l(rec_q_mutex_);
+				head_close_ = true;
+			}
+			rec_q_cv_.notify_one();
 			Log("[deoculus] head recording done");
 		}
-		if (pipe_.load() && now > pipe_until_) {
-			std::lock_guard<std::mutex> lk(pipe_mutex_);
-			std::fclose(pipe_.load());
-			pipe_ = nullptr;
+		if (pipe_on_.load() && now > pipe_until_) {
+			pipe_on_ = false;
+			{
+				std::lock_guard<std::mutex> l(rec_q_mutex_);
+				pipe_close_ = true;
+			}
+			rec_q_cv_.notify_one();
 			Log("[deoculus] pipeline recording done");
 		}
 		if (now - rec_check_ < std::chrono::seconds(1)) return;
 		rec_check_ = now;
 		{
 			std::string pt = DriverRoot() + "\\record_pipeline";
-			if (!pipe_.load() && GetFileAttributesA(pt.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			bool pipe_busy = pipe_on_.load();
+			{
+				std::lock_guard<std::mutex> l(rec_q_mutex_);
+				pipe_busy = pipe_busy || pipe_close_;
+			}
+			if (!pipe_busy && GetFileAttributesA(pt.c_str()) != INVALID_FILE_ATTRIBUTES) {
 				int secs = 30;
 				if (FILE *tf = std::fopen(pt.c_str(), "rb")) { if (std::fscanf(tf, "%d", &secs) != 1) secs = 30; std::fclose(tf); }
 				DeleteFileA(pt.c_str());
@@ -271,9 +467,13 @@ public:
 					static char vbuf[1 << 20];
 					std::setvbuf(pf, vbuf, _IOFBF, sizeof(vbuf));
 					std::fprintf(pf, "stage,host_us,dev_us,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14\n");
-					std::lock_guard<std::mutex> lk(pipe_mutex_);
+					EnsureRecWriter();
+					{
+						std::lock_guard<std::mutex> l(rec_q_mutex_);
+						pipe_file_ = pf;
+					}
 					pipe_until_ = now + std::chrono::seconds(std::max(3, std::min(secs, 120)));
-					pipe_ = pf;
+					pipe_on_ = true;
 					Log("[deoculus] pipeline recording started (%d s)", secs);
 				}
 			}
@@ -282,15 +482,26 @@ public:
 			// head pose recording: while <driver>\\record_head exists (content = seconds), every pose
 			// sent to SteamVR goes to slam\\rec_head.csv
 			std::string ht = DriverRoot() + "\\record_head";
-			if (!rec_head_ && GetFileAttributesA(ht.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			bool head_busy = rec_head_on_.load();
+			{
+				std::lock_guard<std::mutex> l(rec_q_mutex_);
+				head_busy = head_busy || head_close_;
+			}
+			if (!head_busy && GetFileAttributesA(ht.c_str()) != INVALID_FILE_ATTRIBUTES) {
 				int secs = 20;
 				if (FILE *tf = std::fopen(ht.c_str(), "rb")) { if (std::fscanf(tf, "%d", &secs) != 1) secs = 20; std::fclose(tf); }
 				DeleteFileA(ht.c_str());
 				if (FILE *hf = std::fopen((DriverRoot() + "\\slam\\rec_head.csv").c_str(), "w")) {
+					static char hbuf[1 << 16];
+					std::setvbuf(hf, hbuf, _IOFBF, sizeof(hbuf));
 					std::fprintf(hf, "t_us,px,py,pz,qw,qx,qy,qz,vx,vy,vz,wx,wy,wz,slam_t_us,sx,sy,sz,resx,resy,resz\n");
-					std::lock_guard<std::mutex> rl(rec_head_mutex_);
-					rec_head_ = hf;
+					EnsureRecWriter();
+					{
+						std::lock_guard<std::mutex> l(rec_q_mutex_);
+						head_file_ = hf;
+					}
 					rec_head_until_ = now + std::chrono::seconds(std::max(3, std::min(secs, 120)));
+					rec_head_on_ = true;
 					Log("[deoculus] head recording started (%d s)", secs);
 				}
 			}
@@ -316,6 +527,7 @@ public:
 	// Controller-exposure frame: find the controllers' LEDs and solve their poses (constellation).
 	void OnControllerFrame(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride)
 	{
+		const int64_t t_prep = CamNowUs();
 		if (!leds_ || !ctrls_ || !dev_) return;
 		for (int sd = 0; sd < 2; sd++)
 			if (!leds_->HasModel(sd)) {
@@ -324,7 +536,10 @@ public:
 			}
 		const int64_t frame_us = (int64_t)m.frame_ts + cam_epoch_offset_us_;
 		Quat qh;
-		if (!dev_->OrientationAt(frame_us, &qh)) return;
+		if (!dev_->OrientationAt(frame_us, &qh)) {
+			CamTimes().Add(kCtrlPrep, CamNowUs() - t_prep);
+			return;
+		}
 		Mat3d R_wh = QuatToMat(qh), R_hw;
 		for (int i = 0; i < 3; i++)
 			for (int j = 0; j < 3; j++) R_hw.m[i * 3 + j] = R_wh.m[j * 3 + i];
@@ -371,8 +586,23 @@ public:
 					hint_h[sd] = MatVec(R_hw, {pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z});
 					hint[sd] = &hint_h[sd];
 				}
+				// A still controller stays where the last two-camera fix put it. Turning the head
+				// moves it in the headset frame, but not in the room. Seeding from that held place
+				// keeps a one-camera depth slip from becoming the next stereo solve's starting pose.
+				ControllerState cst = ctrls_->Get(sd);
+				if (cst.still && hold_ok_[sd]) {
+					hint_h[sd] = MatVec(R_hw, {hold_pw_[sd].x - p_imu.x, hold_pw_[sd].y - p_imu.y, hold_pw_[sd].z - p_imu.z});
+					hint[sd] = &hint_h[sd];
+				} else if (!cst.still) {
+					hold_ok_[sd] = false;
+				}
 			}
-		leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint, hint_R);
+		CamTimes().Add(kCtrlPrep, CamNowUs() - t_prep);
+		{
+			CamSpan process(kCtrlProcess);
+			leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint, hint_R);
+		}
+		const int64_t t_after = CamNowUs();
 		PublishStatus();
 		// frames with only 2-4 LEDs of a controller: its dots go to the filter one by one
 		for (int sd = 0; sd < 2; sd++) {
@@ -414,12 +644,36 @@ public:
 			if (!cp.valid || cp.frame_us != frame_us) continue;
 			OptPose &o = opt_[sd];
 			Vec3 pw = Add3(p_imu, MatVec(R_wh, cp.t_head));
+			ControllerState cst = ctrls_->Get(sd);
+			const bool stereo = cp.cams >= 2 && cp.leds >= 7 && cp.rms_px < 1.2;
+			if (cst.still && stereo && !hold_ok_[sd]) {
+				hold_pw_[sd] = pw;
+				hold_ok_[sd] = true;
+			}
+			bool held = false;
+			if (cst.still && hold_ok_[sd]) {
+				const double dx = pw.x - hold_pw_[sd].x, dy = pw.y - hold_pw_[sd].y, dz = pw.z - hold_pw_[sd].z;
+				const double err = std::sqrt(dx * dx + dy * dy + dz * dz);
+				// One camera cannot measure distance well enough to move a controller that is not
+				// moving. A two-camera fit that landed somewhere else is the slipped solve, not motion.
+				// But if fits keep landing somewhere else, it did move: let go.
+				hold_miss_[sd] = err > 0.02 ? hold_miss_[sd] + 1 : 0;
+				if (hold_miss_[sd] >= 8) {
+					hold_ok_[sd] = false;
+					hold_miss_[sd] = 0;
+				} else if (cp.cams < 2 || err > 0.04) {
+					pw = hold_pw_[sd];
+					held = true;
+				}
+			} else if (!cst.still) {
+				hold_ok_[sd] = false;
+			}
 			if (void *tp = touch_ptr_[sd].load()) {
 				Mat3d Rw = MatMul3(R_wh, cp.R_head);
 				// one camera: tell the filter the line of sight (from the headset, close enough to the
 				// camera), along which this fix's distance is loose
 				Vec3 los{pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z};
-				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, cp.cams, cp.cams == 1 ? &los : nullptr);
+				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, held ? 2 : cp.cams, held ? nullptr : (cp.cams == 1 ? &los : nullptr));
 			}
 			if (rec_fix_) {
 				std::lock_guard<std::mutex> rl(rec_mutex_);
@@ -446,6 +700,7 @@ public:
 			o.R = MatMul3(R_wh, cp.R_head);
 			o.leds = cp.leds;
 		}
+		CamTimes().Add(kCtrlAfter, CamNowUs() - t_after);
 	}
 	static Mat3d QuatToMat(const Quat &q)
 	{
@@ -549,6 +804,7 @@ public:
 	// Saves the next frames as binary PGM + a metadata line, when <driver>\dump_frames exists.
 	void DumpFrame(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride, bool ctrl)
 	{
+		std::lock_guard<std::mutex> dump_frame_lock(dump_frame_mu_);
 		auto now = std::chrono::steady_clock::now();
 		if (dump_left_ <= 0) {
 			if (now - last_dump_check_ < std::chrono::milliseconds(500)) return;
@@ -758,8 +1014,10 @@ public:
 	HANDLE pt_map_ = nullptr;
 	uint8_t *pt_mem_ = nullptr;
 	bool pt_tried_ = false;
+	std::mutex pt_mu_;
 	void PublishPassthrough(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride, bool ctrl)
 	{
+		std::lock_guard<std::mutex> pt_lock(pt_mu_);
 		if (!pt_mem_) {
 			if (pt_tried_) return;
 			pt_tried_ = true;
@@ -807,10 +1065,20 @@ public:
 
 	void OnSlamFrame(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride)
 	{
-		DumpFrame(m, img, w, h, stride, false);
-		AutoExposure(m, img, w, h, stride);
-		ApplyExposure(); // motion cap: every frame, so it reacts within a frame or two
-		PublishPassthrough(m, img, w, h, stride, false);
+		CamSpan total(kSlamTotal);
+		{
+			CamSpan dump(kSlamDump);
+			DumpFrame(m, img, w, h, stride, false);
+		}
+		{
+			CamSpan ae(kSlamAe);
+			AutoExposure(m, img, w, h, stride);
+			ApplyExposure(); // motion cap: every frame, so it reacts within a frame or two
+		}
+		{
+			CamSpan pass(kSlamPass);
+			PublishPassthrough(m, img, w, h, stride, false);
+		}
 		// firmware camera ids in the calibration's order: front-left, front-right, then (5) side-left,
 		// side-right, top, or (3) top
 		static const int kCamIds5[5] = {3, 2, 1, 4, 0}, kCamIds3[3] = {3, 2, 0};
@@ -829,14 +1097,20 @@ public:
 		}
 		const uint32_t n = slam->CamCount();
 		const uint8_t *ptrs[5] = {};
+		const int64_t t_crop = CamNowUs();
 		for (uint32_t i = 0; i < n; i++) {
 			int id = n == 3 ? kCamIds3[i] : kCamIds5[i];
 			int x0 = RiftSCamera::ViewX(id), y0 = RiftSCamera::ViewY(m, id);
-			if (x0 + 640 > w || y0 + 480 > h) { slam_skip_[2]++; return; }
+			if (x0 + 640 > w || y0 + 480 > h) {
+				CamTimes().Add(kSlamCrop, CamNowUs() - t_crop);
+				slam_skip_[2]++;
+				return;
+			}
 			for (int y = 0; y < 480; y++)
 				std::memcpy(&cam_buf_[i][(size_t)y * 640], img + (size_t)(y0 + y) * stride + x0, 640);
 			ptrs[i] = cam_buf_[i].data();
 		}
+		CamTimes().Add(kSlamCrop, CamNowUs() - t_crop);
 		// Basalt wants the moment the image was taken: the middle of the exposure. The frame timestamp
 		// marks the start (assumed; exposure in us), and with auto-exposure the exposure length keeps
 		// changing, so the offset matters. Average of the two front cameras (one time per frame set).
@@ -845,7 +1119,10 @@ public:
 		// measured correction of the camera timestamp vs the IMU clock (tuning "camera_time_offset_ms",
 		// found with 28-camera-timing-sweep.py against a Vive tracker)
 		t_push += (int64_t)std::llround(cam_time_offset_ms_.load() * 1000.0);
+		const int64_t t_push_us = CamNowUs();
 		slam->PushFrames(t_push * 1000, ptrs, 640, 480, 640);
+		if (room_ && room_on_.load() && n >= 2 && room_->WantFrame(t_push, dev_->GetState().worn)) room_->Offer(t_push, ptrs[0], ptrs[1]);
+		CamTimes().Add(kSlamPush, CamNowUs() - t_push_us);
 		Pipe("frame", frame_us, {(double)t_push, (double)m.slam_exposure[3], (double)m.slam_exposure[2]});
 	}
 
@@ -866,6 +1143,7 @@ public:
 	void StopUsb()
 	{
 		if (cam_) cam_->Stop();
+		if (room_) room_->Stop(); // saves the map
 		if (ctrls_) ctrls_->Stop();
 		if (dev_) dev_->Stop();
 		slam_cur_ = nullptr;
@@ -877,6 +1155,7 @@ public:
 		}
 		dump_cv_.notify_all();
 		if (dump_thread_.joinable()) dump_thread_.join();
+		StopRecWriter();
 		if (st_mem_) UnmapViewOfFile(st_mem_);
 		if (st_map_) CloseHandle(st_map_);
 		st_mem_ = nullptr;
@@ -885,6 +1164,79 @@ public:
 		if (pt_map_) CloseHandle(pt_map_);
 		pt_mem_ = nullptr;
 		pt_map_ = nullptr;
+	}
+
+	// Tell games which parts of each eye image the lens never shows (hidden_area.h).
+	void SetHiddenAreaMesh()
+	{
+		if (!VRSettings()->GetBool(kSection, "hidden_area")) {
+			Log("[deoculus] hidden area mask: off");
+			return;
+		}
+		LensParams L;
+		{
+			std::lock_guard<std::mutex> lk(lens_mutex_);
+			L = lens_;
+		}
+		const double tv = std::max(L.fov_up, L.fov_down);
+		CVRHiddenAreaHelpers helper(VRPropertiesRaw());
+		for (int e = 0; e < 2; e++) {
+			const EVREye eye = e == 0 ? Eye_Left : Eye_Right;
+			HiddenArea m = BuildHiddenArea(frustum_[e], e == 0 ? L.fov_outer : L.fov_inner, e == 0 ? L.fov_inner : L.fov_outer, tv);
+			const ETrackedPropertyError e1 = helper.SetHiddenArea(eye, k_eHiddenAreaMesh_Standard, m.standard.data(), (uint32_t)m.standard.size());
+			const ETrackedPropertyError e2 = helper.SetHiddenArea(eye, k_eHiddenAreaMesh_Inverse, m.inverse.data(), (uint32_t)m.inverse.size());
+			const ETrackedPropertyError e3 = helper.SetHiddenArea(eye, k_eHiddenAreaMesh_LineLoop, m.loop.data(), (uint32_t)m.loop.size());
+			Log("[deoculus] hidden area mask, %s eye: %.1f%% of the image skipped (%d triangles, errors %d %d %d)",
+			    e == 0 ? "left" : "right", 100 * m.hidden_fraction, (int)m.standard.size() / 3, (int)e1, (int)e2, (int)e3);
+		}
+	}
+
+	// Just before a game frame is shown, SteamVR shifts it to the newest head position. Without a
+	// depth image it treats the whole picture as a flat sheet 2 m away, so moving the view (space
+	// drag most of all) zooms and skews everything. It takes the sheet's distance from the gaze
+	// point instead when "gazeDepReprojectEnable2" is on, so give it a point far ahead: head
+	// turns are still corrected, and the picture is no longer stretched by movement.
+	// The Rift S has no eye tracking and this doesn't claim any: active/valid/tracked stay false.
+	void CreateFarImagePoint(PropertyContainerHandle_t c)
+	{
+		const EVRInputError err = VRDriverInput()->CreateEyeTrackingComponent(c, "/eyetracking", &far_point_);
+		if (err != VRInputError_None) {
+			far_point_ = k_ulInvalidInputComponentHandle;
+			Log("[deoculus] far image point: SteamVR refused the component (error %d)", (int)err);
+		}
+	}
+	void UpdateFarImagePoint()
+	{
+		if (far_point_ == k_ulInvalidInputComponentHandle || id_ == k_unTrackedDeviceIndexInvalid) return;
+		const auto now = std::chrono::steady_clock::now();
+		const double dist = far_image_m_.load();
+		if (dist == far_applied_m_ && now - far_sent_ < std::chrono::milliseconds(100)) return;
+		far_sent_ = now;
+		if (dist > 0) {
+			VREyeTrackingData_t d = {};
+			d.vGazeTarget.v[2] = (float)-dist; // head space: straight ahead
+			const EVRInputError err = VRDriverInput()->UpdateEyeTrackingComponent(far_point_, &d, 0);
+			if (err != far_err_) {
+				far_err_ = err;
+				if (err != VRInputError_None) Log("[deoculus] far image point: update failed (error %d)", (int)err);
+			}
+			if (err != VRInputError_None) return;
+		}
+		if (dist != far_applied_m_) {
+			EVRSettingsError se = VRSettingsError_None;
+			if (dist > 0) VRSettings()->SetBool("steamvr", "gazeDepReprojectEnable2", true, &se);
+			else VRSettings()->RemoveKeyInSection("steamvr", "gazeDepReprojectEnable2", &se);
+			if (dist > 0) Log("[deoculus] game image is shifted as if %.0f m away (setting error %d)", dist, (int)se);
+			else Log("[deoculus] game image distance: SteamVR's own (setting error %d)", (int)se);
+			far_applied_m_ = dist;
+		}
+	}
+	// Other headsets don't feed the point, so the switch must not outlive this driver.
+	void RemoveFarImagePoint()
+	{
+		EVRSettingsError se = VRSettingsError_None;
+		if (far_applied_m_ > 0) VRSettings()->RemoveKeyInSection("steamvr", "gazeDepReprojectEnable2", &se);
+		far_applied_m_ = -1;
 	}
 
 	// ---------------- ITrackedDeviceServerDriver ----------------
@@ -913,6 +1265,8 @@ public:
 		VRProperties()->SetBoolProperty(c, Prop_DisplayDebugMode_Bool, false);
 		VRProperties()->SetUint64Property(c, Prop_CurrentUniverseId_Uint64, 0xDE0C);
 		ApplyIpd();
+		SetHiddenAreaMesh();
+		CreateFarImagePoint(c);
 		Log("[deoculus] HMD activated as device %u", id);
 		return VRInitError_None;
 	}
@@ -1171,9 +1525,9 @@ public:
 				          std::chrono::steady_clock::now().time_since_epoch()).count();
 				h.p = {p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]};
 			}
-			if (FILE *hf = rec_head_.load()) {
-				std::lock_guard<std::mutex> rl(rec_head_mutex_);
-				if (rec_head_) {
+			if (rec_head_on_.load()) {
+				rec_producers_.fetch_add(1);
+				if (rec_head_on_.load()) {
 					int64_t now_us = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
 					                     std::chrono::steady_clock::now().time_since_epoch()).count();
 					int64_t st0;
@@ -1183,12 +1537,21 @@ public:
 						st0 = slam_have_pos_ ? dev_->DeviceToHostUs(slam_t_us_) : 0;
 						sp0 = {slam_pos_[0], slam_pos_[1], slam_pos_[2]};
 					}
-					std::fprintf(hf, "%lld,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%lld,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
-					             (long long)now_us, p.vecPosition[0], p.vecPosition[1], p.vecPosition[2], p.qRotation.w,
-					             p.qRotation.x, p.qRotation.y, p.qRotation.z, p.vecVelocity[0], p.vecVelocity[1], p.vecVelocity[2],
-					             p.vecAngularVelocity[0], p.vecAngularVelocity[1], p.vecAngularVelocity[2], (long long)st0, sp0.x,
-					             sp0.y, sp0.z, hres_.x, hres_.y, hres_.z);
+					RecLine line;
+					line.dest = kRecHead;
+					int n = std::snprintf(line.text, sizeof(line.text),
+					                      "%lld,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%lld,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f",
+					                      (long long)now_us, p.vecPosition[0], p.vecPosition[1], p.vecPosition[2], p.qRotation.w,
+					                      p.qRotation.x, p.qRotation.y, p.qRotation.z, p.vecVelocity[0], p.vecVelocity[1], p.vecVelocity[2],
+					                      p.vecAngularVelocity[0], p.vecAngularVelocity[1], p.vecAngularVelocity[2], (long long)st0, sp0.x,
+					                      sp0.y, sp0.z, hres_.x, hres_.y, hres_.z);
+					if (n > 0) {
+						if (n >= (int)sizeof(line.text)) n = (int)sizeof(line.text) - 1;
+						line.n = (uint16_t)n;
+						EnqueueRec(line);
+					}
 				}
+				rec_producers_.fetch_sub(1);
 			}
 		}
 		// How old this pose already is: the newest motion-sensor sample it's built from was taken
@@ -1341,14 +1704,25 @@ public:
 	// stuck one is parked (its threads may still be inside Basalt) and stopped at shutdown.
 	void SlamWatchdog()
 	{
+		// A runaway or put-back-on restart is already waiting for the head to stop. Restarting
+		// here would start Basalt while the head is still moving.
+		if (restart_when_still_ || restart_runaway_) return;
 		auto now = std::chrono::steady_clock::now();
 		uint64_t frames = slam_->frames_pushed.load() + slam_->frames_dropped.load(), poses = slam_->poses_out.load();
-		// Case 1: frames reach Basalt but no poses come out for 2 s (Basalt stuck).
-		if (poses != wd_poses_ || frames == wd_frames_) {
+		// Case 1: frames reach Basalt but no poses come out for 2 s (Basalt stuck). A check with no
+		// new frame must not clear this timer. The clock also starts at the first frame, not at
+		// process start: the cameras take several seconds to appear, and an unset clock looks like
+		// Basalt has already been stuck the whole time.
+		if (poses != wd_poses_) {
 			wd_poses_ = poses; wd_frames_ = frames; wd_since_ = now;
-		} else {
+		} else if (frames != wd_frames_) {
 			wd_frames_ = frames;
-			if (now - wd_since_ > std::chrono::seconds(2)) { RestartBasalt("camera tracking stuck (no poses for 2 s)"); return; }
+			if (wd_since_ == std::chrono::steady_clock::time_point{})
+				wd_since_ = now;
+			else if (now - wd_since_ > std::chrono::seconds(2)) {
+				RestartBasalt("camera tracking stuck (no poses for 2 s)");
+				return;
+			}
 		}
 		// Case 2: head-tracking frames keep coming from the cameras, but none reach Basalt (pushed or
 		// dropped) for 2 s - they're skipped on the way. After a camera stream restart Basalt stopped
@@ -1385,6 +1759,7 @@ public:
 			slam_old_.push_back(std::move(slam_));
 			return;
 		}
+		if (room_) room_->Request(true);
 		yaw_init_ = false;   // re-lock heading to the new Basalt
 		realign_pos_ = true; // and continue from the current position
 		wd_poses_ = 0; wd_frames_ = 0; wd_since_ = now;
@@ -1395,29 +1770,165 @@ public:
 	// Accelerometer direction while the headset is at rest (head frame) - the plain truth for "up",
 	// to check Basalt's gravity against.
 	std::mutex rest_mutex_;
+	SteadyCheck steady_;
+	bool HeadSteady()
+	{
+		std::lock_guard<std::mutex> lk(rest_mutex_);
+		return steady_.Steady();
+	}
 	Vec3 rest_acc_;
-	double rest_t_ = 0;
+	double rest_t_ = 0, motion_t_ = 0;
 	void TrackRestAccel(const float a[3], const float g[3])
 	{
 		const double al = std::sqrt((double)a[0] * a[0] + (double)a[1] * a[1] + (double)a[2] * a[2]);
 		const double gl = std::sqrt((double)g[0] * g[0] + (double)g[1] * g[1] + (double)g[2] * g[2]);
-		std::lock_guard<std::mutex> lk(rest_mutex_);
-		if (std::fabs(al - 9.81) < 0.15 && gl < 0.05) {
-			const double k = 0.01; // ~0.1 s at 1 kHz
-			if (rest_t_ == 0) rest_acc_ = {a[0], a[1], a[2]};
-			rest_acc_ = {rest_acc_.x + k * (a[0] - rest_acc_.x), rest_acc_.y + k * (a[1] - rest_acc_.y), rest_acc_.z + k * (a[2] - rest_acc_.z)};
-			rest_t_ += 0.001;
-		} else {
-			rest_t_ = 0;
+		{
+			std::lock_guard<std::mutex> lk(rest_mutex_);
+			if (std::fabs(al - 9.81) < 0.15 && gl < 0.05) {
+				const double k = 0.01; // ~0.1 s at 1 kHz
+				if (rest_t_ == 0) rest_acc_ = {a[0], a[1], a[2]};
+				rest_acc_ = {rest_acc_.x + k * (a[0] - rest_acc_.x), rest_acc_.y + k * (a[1] - rest_acc_.y), rest_acc_.z + k * (a[2] - rest_acc_.z)};
+				rest_t_ += 0.001;
+				motion_t_ = 0;
+			} else {
+				// A single noisy gyro sample is not the headset moving. Require ~50 ms of motion
+				// before the tilt check drops a rest that took time to earn.
+				motion_t_ += 0.001;
+				if (motion_t_ > 0.05) {
+					rest_t_ = 0;
+					motion_t_ = 0;
+				}
+			}
+		}
+		UpdateDeskRest();
+	}
+	// Taking the headset off blanks the displays. Pause starts when it is off and
+	// still for 1 s. With the headset on, rest starts after 30 s of stillness.
+	// The position is saved and held. If it stays on and still for 15 minutes,
+	// the displays turn off until it moves.
+	void UpdateDeskRest()
+	{
+		const bool worn = dev_ && dev_->GetState().worn;
+		double still_s = 0;
+		{
+			std::lock_guard<std::mutex> lk(rest_mutex_);
+			still_s = rest_t_;
+		}
+		if (worn && still_s >= 15.0 * 60.0) {
+			if (!rest_screen_off_) {
+				rest_screen_off_ = true;
+				if (dev_) dev_->RequestScreen(false);
+				Log("[deoculus] rest: worn and still for 15 minutes, displays off");
+			}
+		} else if (rest_screen_off_ && worn && still_s <= 0) {
+			rest_screen_off_ = false;
+			if (dev_) dev_->RequestScreen(true);
+			Log("[deoculus] rest: movement, displays on");
+		}
+		const bool pause = !worn && still_s >= 1.0;
+		const bool rest = worn && still_s >= 30.0;
+		if (!pause && !rest) {
+			if (resting_.exchange(false)) {
+				SetEnvironmentVariableA("DEOCULUS_REST_HOLD", "0");
+				Log("[deoculus] rest ended");
+			}
+			return;
+		}
+		if (!resting_.load()) {
+			Vec3 saved{};
+			bool have = false;
+			{
+				std::lock_guard<std::mutex> lk(hkf_mutex_);
+				if (hkf_.ok) {
+					saved = {hkf_.x[0], hkf_.x[1], hkf_.x[2]};
+					hkf_.x[3] = hkf_.x[4] = hkf_.x[5] = 0;
+					have = true;
+				}
+			}
+			if (!have) {
+				std::lock_guard<std::mutex> lk(slam_mutex_);
+				if (slam_have_pos_) {
+					saved = {slam_pos_[0], slam_pos_[1], slam_pos_[2]};
+					have = true;
+				}
+			}
+			if (!have) return;
+			rest_pos_ = saved;
+			resting_ = true;
+			SetEnvironmentVariableA("DEOCULUS_REST_HOLD", "1");
+			Log("[deoculus] %s: position saved %.3f %.3f %.3f", pause ? "pause, headset off and still" : "rest, headset on and still",
+			    saved.x, saved.y, saved.z);
 		}
 	}
 	double tilt_sum_ = 0, tilt_pitch_sum_ = 0, tilt_roll_sum_ = 0;
 	int tilt_n_ = 0;
 	std::chrono::steady_clock::time_point tilt_log_{}, timing_log_{};
 
+	// First start: SteamVR usually comes up while the headset is being picked up or put on, and
+	// Basalt started then gets a wrong "down" and runs away. Give it nothing until the head cameras
+	// deliver and the headset has been calm for 0.3 s. Rotation (and the neck model) work meanwhile.
+	std::unique_ptr<RoomMapWorker> room_;
+	std::atomic<bool> room_on_{true}; // tuning.json "room_map" (live)
+	// The room map recognised the place (asked for at start, after a Basalt restart and at put-on):
+	// take its heading and position. pc = Basalt's position now. True if the view has to move.
+	bool ApplyRoomFix(const Vec3 &pc)
+	{
+		RoomMapWorker::Result r;
+		if (!room_ || !room_on_.load() || realign_pos_ || !room_->Take(&r)) return false;
+		const roommap::V3 p{pc.x, pc.y, pc.z}, old{slam_pos_off_.x, slam_pos_off_.y, slam_pos_off_.z};
+		const roommap::V3 was = roommap::RotY(slam_yaw_) * p + old, is = roommap::RotY(r.link.yaw) * p + r.link.off;
+		const double turn = std::remainder(r.link.yaw - slam_yaw_, 2 * 3.14159265358979), moved = roommap::Len(is - was);
+		if (!std::isfinite(turn) || !std::isfinite(moved)) return false;
+		const bool move = moved > 0.01 || std::fabs(turn) > 0.005;
+		Log("[deoculus room] room recognised (%d points): position was off by %.1f cm, heading by %.1f deg%s", r.inliers, moved * 100,
+		    turn * 57.29578, move ? " - corrected" : "");
+		if (!move) return false;
+		// remembered positions move along
+		const roommap::V3 shift = r.link.off - roommap::RotY(turn) * old;
+		const double c = std::cos(turn), s = std::sin(turn), sh[3] = {shift.x, shift.y, shift.z};
+		worn_spot_.Moved(c, s, sh);
+		off_pos_ = {c * off_pos_.x + s * off_pos_.z + shift.x, off_pos_.y + shift.y, -s * off_pos_.x + c * off_pos_.z + shift.z};
+		slam_yaw_ = r.link.yaw;
+		slam_pos_off_ = {r.link.off.x, r.link.off.y, r.link.off.z};
+		std::lock_guard<std::mutex> lk(hkf_mutex_);
+		hkf_meas_t_ = 0; // the position filter starts again at the new place instead of gliding there
+		return true;
+	}
+	WornSpot worn_spot_;
+	static double SteadySeconds(std::chrono::steady_clock::time_point t)
+	{
+		return std::chrono::duration<double>(t.time_since_epoch()).count();
+	}
+	bool slam_wait_first_ = false, slam_wait_logged_ = false;
+	std::chrono::steady_clock::time_point slam_wait_since_{};
+	bool WaitForFirstStart()
+	{
+		if (!slam_wait_first_) return false;
+		cam_time_restart_ = false; // nothing running to restart yet
+		if (!cam_ || cam_->slam_frames.load() < 5) return true;
+		const auto now = std::chrono::steady_clock::now();
+		if (slam_wait_since_ == std::chrono::steady_clock::time_point{}) slam_wait_since_ = now;
+		const double waited = std::chrono::duration<double>(now - slam_wait_since_).count();
+		if (!HeadSteady()) {
+			if (!slam_wait_logged_ && waited > 1.0) {
+				slam_wait_logged_ = true;
+				Log("[deoculus slam] waiting for the headset to be calm before starting camera tracking");
+			}
+			return true;
+		}
+		slam_wait_first_ = false;
+		wd_poses_ = 0; wd_frames_ = 0; wd_since_ = now;
+		wd_frames2_ = 0; wd_since2_ = now;
+		wd_cam_slam_ = cam_->slam_frames.load();
+		slam_cur_ = slam_.get();
+		Log("[deoculus slam] headset calm after %.1f s - camera tracking starts", waited);
+		return false;
+	}
+
 	void UpdateSlam()
 	{
 		if (!slam_) return;
+		if (WaitForFirstStart()) return;
 		SlamWatchdog();
 		if (cam_time_restart_.exchange(false)) {
 			wd_last_restart_ = {};
@@ -1428,14 +1939,18 @@ public:
 		// off, often km by the time it's picked up. Tracking is NOT paused on the proximity sensor:
 		// it reports "not worn" for seconds at a time while the headset is on (hard leans, the fit
 		// shifting), and pausing froze the head position mid-movement. Instead: remember where
-		// tracking was when the sensor said "off", and when it says "on" again after 3+ s, restart
-		// Basalt only if it has wandered more than 0.5 m since (plus the runaway check below).
+		// tracking was when the sensor said "off", and when it says "on" again after 3+ s:
+		// - the front cameras were blind meanwhile: restart Basalt at the spot where the headset was
+		//   last worn (worn_spot.h). Continuing from where it wandered moved the player ~0.9 m.
+		// - they kept seeing the room: trust it, and restart only if it moved more than 0.5 m
+		//   (plus the runaway check below).
 		{
 			const bool worn = dev_->GetState().worn;
 			auto nowc = std::chrono::steady_clock::now();
 			if (!worn) {
 				if (worn_prev_) {
 					off_since_ = nowc;
+					worn_spot_.TakenOff(SteadySeconds(nowc));
 					std::lock_guard<std::mutex> lk(slam_mutex_);
 					off_pos_ = {slam_pos_[0], slam_pos_[1], slam_pos_[2]};
 					off_pos_ok_ = slam_have_pos_;
@@ -1443,22 +1958,73 @@ public:
 				worn_prev_ = false;
 			} else if (!worn_prev_) {
 				worn_prev_ = true;
-				if (nowc - off_since_ > std::chrono::seconds(3) && off_pos_ok_) check_after_on_ = true;
-			}
-			if (restart_when_still_) {
-				// Basalt takes "down" from its first moments: starting it while the headset is being
-				// pulled on gave it a 16 deg wrong tilt, which it then pulled the view toward. Wait
-				// until the head is still for half a second - but never more than 2 s (camera
-				// tracking is ignored meanwhile, so the head position is frozen).
-				bool rest;
-				{
-					std::lock_guard<std::mutex> lk(rest_mutex_);
-					rest = rest_t_ > 0.5;
+				if (room_ && nowc - off_since_ > std::chrono::seconds(3)) room_->Request(false); // check where we are
+				double spot[3];
+				if (worn_spot_.PutOn(SteadySeconds(nowc), spot)) {
+					double moved;
+					{
+						std::lock_guard<std::mutex> lk(slam_mutex_);
+						const double dx = slam_pos_[0] - spot[0], dy = slam_pos_[1] - spot[1], dz = slam_pos_[2] - spot[2];
+						moved = std::sqrt(dx * dx + dy * dy + dz * dz);
+						for (int k = 0; k < 3; k++) { slam_pos_[k] = spot[k]; slam_vel_[k] = 0; }
+						slam_home_ = {spot[0], spot[1], spot[2]};
+						slam_home_set_ = true;
+					}
+					Log("[deoculus slam] cameras were blind while the headset was off (tracking wandered %.2f m) - back to where it was worn, %.3f %.3f %.3f",
+					    moved, spot[0], spot[1], spot[2]);
+					BeginSlamHold(); // stay there until the headset is on and calm, then start fresh
+					restart_when_still_ = true;
+					restart_wait_since_ = nowc;
+					restart_runaway_ = false;
+					runaway_ = false;
+					check_after_on_ = false;
+				} else if (nowc - off_since_ > std::chrono::seconds(3) && off_pos_ok_) {
+					check_after_on_ = true;
 				}
-				if (!rest && nowc - restart_wait_since_ < std::chrono::seconds(2)) { slam_->Poll(); return; }
+			}
+			if (restart_when_still_ || restart_runaway_) {
+				// Basalt takes "down" from its first moments: starting it while the headset is being
+				// pulled on, or while the head is still swinging, gave it a wrong tilt. Wait until
+				// the head is calm (steady.h). A put-back also waits until the headset is
+				// worn again. The old 2 s put-back timeout started Basalt mid-donning (tilt 5.8 deg)
+				// and tracking ran away. A runaway restart keeps waiting for the same reason.
+				const bool rest = HeadSteady();
+				const bool put_back_waiting = restart_when_still_ && !restart_runaway_;
+				if (!rest || (put_back_waiting && !worn)) {
+					slam_->Poll();
+					// Keep the camera clock fresh. The published position stays at the last good
+					// point: letting the filter integrate with no camera fix walked thousands of
+					// metres while this wait lasted.
+					if (dev_) {
+						std::lock_guard<std::mutex> lk(slam_mutex_);
+						slam_t_us_ = dev_->LastImuDeviceUs();
+					}
+					return;
+				}
+				const bool runaway_restart = restart_runaway_;
 				restart_when_still_ = false;
+				restart_runaway_ = false;
+				check_after_on_ = false;
 				wd_last_restart_ = {}; // always allowed here
-				RestartBasalt("headset put back on");
+				if (runaway_restart) {
+					// Continue from the position held during the wait, not from the filter.
+					// The filter used to keep the runaway, and copying it here is what left
+					// the headset thousands of metres away after the restart.
+					std::lock_guard<std::mutex> lk(slam_mutex_);
+					slam_home_ = {slam_pos_[0], slam_pos_[1], slam_pos_[2]};
+					slam_home_set_ = true;
+				}
+				{
+					std::lock_guard<std::mutex> lk(hkf_mutex_);
+					if (hkf_.ok && slam_hold_) {
+						hkf_.x[0] = slam_hold_pos_.x;
+						hkf_.x[1] = slam_hold_pos_.y;
+						hkf_.x[2] = slam_hold_pos_.z;
+						hkf_.x[3] = hkf_.x[4] = hkf_.x[5] = 0;
+					}
+					slam_hold_ = false;
+				}
+				RestartBasalt(runaway_restart ? runaway_why_ : "headset put back on");
 				return;
 			}
 		}
@@ -1466,6 +2032,15 @@ public:
 		if (!sp.valid || sp.t_ns == last_slam_t_ns_) return;
 		last_slam_t_ns_ = sp.t_ns;
 		const int64_t t_us = sp.t_ns / 1000;
+		Pipe("feat", t_us, {(double)sp.nfeat[0], (double)sp.nfeat[1], (double)sp.nfeat[2], (double)sp.nfeat[3], (double)sp.nfeat[4]});
+		{
+			auto nowf = std::chrono::steady_clock::now();
+			if (nowf - feat_log_ > std::chrono::seconds(2)) {
+				feat_log_ = nowf;
+				Log("[deoculus slam] tracked features %u %u %u %u %u",
+				    sp.nfeat[0], sp.nfeat[1], sp.nfeat[2], sp.nfeat[3], sp.nfeat[4]);
+			}
+		}
 		// Basalt world is z-up: rotate -90 deg about X to SteamVR's y-up (as Monado does).
 		const Quat C{0.70710678, -0.70710678, 0, 0};
 		Quat qc = QMul(C, Quat{sp.q[3], sp.q[0], sp.q[1], sp.q[2]});
@@ -1504,6 +2079,7 @@ public:
 				slam_yaw_ = ny;
 			}
 		}
+		const bool room_moved = ApplyRoomFix(pc);
 		const Quat Y{std::cos(slam_yaw_ / 2), 0, std::sin(slam_yaw_ / 2), 0};
 		Quat target = QMul(Y, qc);
 		if (tilt_log_pending_) {
@@ -1592,7 +2168,8 @@ public:
 				tilt_n_ = 0;
 			}
 		}
-		dev_->SlamCorrect(t_us, target, 0.05, 0.002);
+		// normally eased in; a room map correction turns the view and moves it in the same instant
+		dev_->SlamCorrect(t_us, target, room_moved ? 1.0 : 0.05, room_moved ? 0.0 : 0.002);
 		{
 			auto nowc = std::chrono::steady_clock::now();
 			if (nowc - timing_log_ > std::chrono::seconds(10)) {
@@ -1612,15 +2189,24 @@ public:
 			realign_pos_ = false;
 		}
 		pw = {pw.x + slam_pos_off_.x, pw.y + slam_pos_off_.y, pw.z + slam_pos_off_.z};
+		if (room_moved) slam_home_ = pw;
+		if (room_ && room_on_.load()) {
+			Quat own;
+			if (dev_->OrientationAt(t_us, &own))
+				room_->Pose(t_us, roommap::FromQuat(qc.w, qc.x, qc.y, qc.z), {pc.x, pc.y, pc.z}, roommap::FromQuat(own.w, own.x, own.y, own.z),
+				            {slam_yaw_, {slam_pos_off_.x, slam_pos_off_.y, slam_pos_off_.z}}, (int)(sp.nfeat[0] + sp.nfeat[1]), worn_prev_, HeadSteady());
+		}
 		if (check_after_on_) {
 			check_after_on_ = false;
 			const Vec3 last = off_pos_;
 			const double dx = pw.x - last.x, dy = pw.y - last.y, dz = pw.z - last.z;
 			const double moved = std::sqrt(dx * dx + dy * dy + dz * dz);
-			if (moved > 0.5) {
+			// with a room map, the map says where the headset is; picking it up is a real movement
+			if (moved > 0.5 && !(room_ && room_on_.load() && room_->Views() > 0)) {
 				Log("[deoculus slam] camera tracking moved %.2f m while the headset was off - restarting it", moved);
 				restart_when_still_ = true;
 				restart_wait_since_ = std::chrono::steady_clock::now();
+				BeginSlamHold();
 				return;
 			}
 		}
@@ -1645,18 +2231,23 @@ public:
 			const bool too_fast = runaway_ && t_us - runaway_since_us_ > 1000000;
 			const bool too_far = dist > 6.0;
 			if (runaway_ || too_far) {
-				// don't follow it: the head keeps its last good position (rotation still updates)
+				// Don't follow it: keep the last good position. Rotation still updates above.
+				{
+					std::lock_guard<std::mutex> lk(slam_mutex_);
+					slam_vel_[0] = slam_vel_[1] = slam_vel_[2] = 0;
+					slam_t_us_ = t_us;
+				}
 				if (too_fast || too_far) {
-					char why[160];
-					std::snprintf(why, sizeof(why), "camera tracking running away (%.1f m/s, %.1f m from start)", spd, dist);
-					if (too_far) {
-						// the last stored position is already far off: go back to where tracking started
-						std::lock_guard<std::mutex> lk(slam_mutex_);
-						slam_pos_[0] = slam_home_.x; slam_pos_[1] = slam_home_.y; slam_pos_[2] = slam_home_.z;
-						slam_vel_[0] = slam_vel_[1] = slam_vel_[2] = 0;
-					}
+					std::snprintf(runaway_why_, sizeof(runaway_why_), "camera tracking running away (%.1f m/s, %.1f m from start)", spd, dist);
+					Log("[deoculus slam] %s - holding the last good position until the head is calm", runaway_why_);
 					runaway_ = false;
-					RestartBasalt(why);
+					restart_runaway_ = true;
+					if (!worn_prev_) worn_spot_.Lost();
+					restart_wait_since_ = std::chrono::steady_clock::now();
+					check_after_on_ = false;
+					// Hold the last good camera position. Zeroing velocity once was not enough:
+					// with no camera fix the filter kept integrating and walked thousands of metres.
+					BeginSlamHold();
 				}
 				return;
 			}
@@ -1669,25 +2260,45 @@ public:
 			if (!slam_have_pos_) Log("[deoculus slam] first position from Basalt");
 			slam_have_pos_ = true;
 		}
+		{
+			const double pp[3] = {pw.x, pw.y, pw.z};
+			worn_spot_.Pose(SteadySeconds(std::chrono::steady_clock::now()), pp, (int)(sp.nfeat[0] + sp.nfeat[1]), worn_prev_);
+		}
 		Pipe("basalt", t_us, {pw.x, pw.y, pw.z, vw.x, vw.y, vw.z, target.w, target.x, target.y, target.z, (double)dev_->DeviceToHostUs(t_us)});
 		HeadKFMeasure(t_us, pw, vw);
 	}
 
 	// ---- head position filter (head_kf.h) ----
 	// History of filter inputs and states, one per IMU sample (~1 kHz), so a camera position
-	// that arrives ~60 ms late is applied at its own moment and the newer samples are replayed.
-	struct HSnap { int64_t t; double R[9]; double aw[3]; double dt; double x[9]; double P[81]; bool valid; };
+	// that arrives late is applied at its own moment and the newer samples are replayed.
+	// acc and aw are the chip's gravity-free world acceleration. The filter tracks that chip,
+	// which is the point the cameras measure.
+	struct HSnap { int64_t t; double R[9]; double acc[3]; double aw[3]; double w[3]; double dt; double x[9]; double P[81]; double sp[3]; bool valid; bool ready; };
 	static constexpr size_t kHS = 1024;
 	std::vector<HSnap> hs_ = std::vector<HSnap>(kHS);
-	uint64_t hs_n_ = 0;
-	int64_t hkf_last_t_ = 0, hkf_meas_t_ = 0;
+	uint64_t hs_n_ = 0, hs_ready_ = 0;
+	int64_t hkf_last_t_ = 0, hkf_meas_t_ = 0, hkf_prop_t_ = 0;
 	HeadKF hkf_;
 	std::mutex hkf_mutex_;
 	std::atomic<bool> head_filter_{true}; // tuning.json "head_filter"
-	std::atomic<double> hkf_accel_noise_{0.1}, hkf_cam_noise_{3.0}; // "head_filter_accel_noise", "head_filter_camera_noise_mm"
-	double hkf_err_sum_ = 0, hkf_err_max_ = 0;
-	int hkf_err_n_ = 0, hkf_resets_ = 0;
+	std::atomic<double> hkf_accel_noise_{0.1}, hkf_cam_noise_{3.0}, hkf_look_noise_{25.0};
+	double hkf_err_sum_ = 0, hkf_err_max_ = 0, hkf_along_sum_ = 0, hkf_across_sum_ = 0;
+	bool hkf_noise_logged_ = false;
+	int hkf_err_n_ = 0, hkf_still_n_ = 0, hkf_resets_ = 0, hkf_zupt_n_ = 0;
 	std::chrono::steady_clock::time_point hkf_log_{};
+	// Accelerometer-only position, never pulled by the cameras. Compared with the camera
+	// position over the last 0.7 s: the desk recording walked ~5 mm/s in the cameras while
+	// this integral stayed put (a tracker beside the headset moved 0.3 mm).
+	bool sh_ok_ = false;
+	double sh_p_[3] = {}, sh_v_[3] = {};
+	struct CamZ { int64_t t; double z[3]; double sp[3]; };
+	static constexpr int kCZ = 48;
+	CamZ cz_[kCZ]{};
+	int cz_i_ = 0, cz_n_ = 0;
+	// Recent along-look innovations. A depth error that repeats is a real correction;
+	// one frame that jumps away from these is the camera's range noise.
+	double look_hist_[5] = {};
+	int look_hist_n_ = 0, look_hist_i_ = 0;
 
 	static void QToR(const Quat &q, double R[9])
 	{
@@ -1696,7 +2307,10 @@ public:
 		R[3] = 2 * (x * y + w * z); R[4] = 1 - 2 * (x * x + z * z); R[5] = 2 * (y * z - w * x);
 		R[6] = 2 * (x * z - w * y); R[7] = 2 * (y * z + w * x); R[8] = 1 - 2 * (x * x + y * y);
 	}
-	// feed the IMU samples that came in since the last call (hkf_mutex_ held)
+	// feed the IMU samples that came in since the last call (hkf_mutex_ held).
+	// aw is the chip's own acceleration. A neck radius used to be subtracted here; the cameras
+	// never measure that point, and a wrong radius turns a look into a sideways shove that
+	// grows with how fast the head is turning.
 	void AdvanceHeadKF()
 	{
 		if (!dev_) return;
@@ -1708,18 +2322,34 @@ public:
 				HSnap &h = hs_[hs_n_ % kHS];
 				h.t = st.t_us;
 				QToR(st.q, h.R);
-				h.aw[0] = st.acc_w.x; h.aw[1] = st.acc_w.y; h.aw[2] = st.acc_w.z;
-				double dt = hkf_last_t_ ? (st.t_us - hkf_last_t_) * 1e-6 : 0.001;
-				if (dt < 0) dt = 0;
-				if (dt > 0.01) dt = 0.01; // a gap (USB stall, restart): don't integrate it
-				h.dt = dt;
+				h.acc[0] = st.acc_w.x; h.acc[1] = st.acc_w.y; h.acc[2] = st.acc_w.z;
+				h.aw[0] = h.acc[0]; h.aw[1] = h.acc[1]; h.aw[2] = h.acc[2];
+				h.w[0] = st.w.x; h.w[1] = st.w.y; h.w[2] = st.w.z;
+				double dt_real = hkf_last_t_ ? (st.t_us - hkf_last_t_) * 1e-6 : 0.001;
+				if (dt_real < 0) dt_real = 0;
+				if (dt_real > 0.01) dt_real = 0.01; // a gap (USB stall, restart): don't integrate it
+				h.dt = dt_real;
 				h.valid = hkf_.ok;
 				if (hkf_.ok) {
-					hkf_.Propagate(h.R, h.aw, dt);
+					hkf_.Propagate(h.R, h.aw, h.dt);
 					std::memcpy(h.x, hkf_.x, sizeof(h.x));
 					std::memcpy(h.P, hkf_.P, sizeof(h.P));
 				}
+				if (sh_ok_) {
+					double rb[3];
+					for (int a = 0; a < 3; a++)
+						rb[a] = h.R[a * 3] * hkf_.x[6] + h.R[a * 3 + 1] * hkf_.x[7] + h.R[a * 3 + 2] * hkf_.x[8];
+					for (int a = 0; a < 3; a++) {
+						const double aa = h.aw[a] - rb[a];
+						sh_p_[a] += sh_v_[a] * h.dt + 0.5 * aa * h.dt * h.dt;
+						sh_v_[a] += aa * h.dt;
+					}
+				}
+				h.sp[0] = sh_p_[0]; h.sp[1] = sh_p_[1]; h.sp[2] = sh_p_[2];
+				h.ready = true;
+				hkf_prop_t_ = h.t;
 				hs_n_++;
+				hs_ready_ = hs_n_;
 				hkf_last_t_ = st.t_us;
 			}
 			if (n < 256) break;
@@ -1730,6 +2360,7 @@ public:
 	{
 		std::lock_guard<std::mutex> lk(hkf_mutex_);
 		AdvanceHeadKF();
+		if (resting_.load()) return;
 		if (hs_n_ == 0) return;
 		const size_t count = hs_n_ < kHS ? (size_t)hs_n_ : kHS;
 		size_t back = 0;
@@ -1737,33 +2368,157 @@ public:
 		if (back >= count) return; // older than the history (shouldn't happen: ~1 s kept)
 		const uint64_t k = hs_n_ - 1 - back;
 		HSnap &h = hs_[k % kHS];
-		const double z[3] = {pw.x, pw.y, pw.z}, v[3] = {vw.x, vw.y, vw.z};
+		if (!h.ready) return;
+		// Camera pose is the chip, and so is the filter.
+		const double z[3] = {pw.x, pw.y, pw.z};
+		const double v[3] = {vw.x, vw.y, vw.z};
 		const double spd = std::sqrt(vw.x * vw.x + vw.y * vw.y + vw.z * vw.z);
-		// Basalt's position is good to a few mm at rest, less in fast (blurred) movement
+		// Across the view the fix is a few millimetres. Along the look it is a couple of centimetres.
 		const double sig = hkf_cam_noise_.load() * 1e-3 + 0.01 * spd;
+		bool quiet = false;
+		{
+			std::lock_guard<std::mutex> rk(rest_mutex_);
+			quiet = rest_t_ > 2.0;
+		}
+		// Mean optical axis of the two front cameras, in the IMU frame (x right, y up, z back):
+		// forward and about 20 deg down. rifts_calib_2.json, T_imu_cam +Z.
+		const double look_i[3] = {0.00229963, -0.34845958, -0.93732099};
+		const double *R = h.R;
+		double axis[3] = {
+		    R[0] * look_i[0] + R[1] * look_i[1] + R[2] * look_i[2],
+		    R[3] * look_i[0] + R[4] * look_i[1] + R[5] * look_i[2],
+		    R[6] * look_i[0] + R[7] * look_i[1] + R[8] * look_i[2]};
+		const double an = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+		if (an > 1e-9) { axis[0] /= an; axis[1] /= an; axis[2] /= an; }
 		hkf_.sig_a = hkf_accel_noise_.load();
+		// Camera motion over ~0.7 s against the accelerometer-only integral over the same span.
+		// A desk sit walked the cameras ~5 mm/s with the accelerometer at rest. A lean shows up
+		// in both, so the two displacements agree and the camera fix is used.
+		bool camera_ok = true;
+		double cam_win = 0;
+		double imu_m = 1; // no window yet: do not treat the head as still
+		bool have_win = false;
+		double sp_now[3] = {h.sp[0], h.sp[1], h.sp[2]};
+		if (sh_ok_ && cz_n_ > 0) {
+			const int64_t want = t_us - 700000;
+			int64_t told = 0;
+			double z_old[3] = {}, sp_old[3] = {};
+			bool have = false;
+			for (int i = 0; i < cz_n_; i++) {
+				if (cz_[i].t <= want && (!have || cz_[i].t > told)) {
+					have = true;
+					told = cz_[i].t;
+					std::memcpy(z_old, cz_[i].z, sizeof(z_old));
+					std::memcpy(sp_old, cz_[i].sp, sizeof(sp_old));
+				}
+			}
+			if (have && t_us - told < 1200000) {
+				double dc[3], di[3];
+				for (int a = 0; a < 3; a++) {
+					dc[a] = z[a] - z_old[a];
+					di[a] = sp_now[a] - sp_old[a];
+				}
+				const double cam_m = std::sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]);
+				imu_m = std::sqrt(di[0] * di[0] + di[1] * di[1] + di[2] * di[2]);
+				have_win = true;
+				cam_win = cam_m;
+				const double ex = dc[0] - di[0], ey = dc[1] - di[1], ez = dc[2] - di[2];
+				const double mis = std::sqrt(ex * ex + ey * ey + ez * ez);
+				const double still = 0.0025; // 2.5 mm: above the tracker's still floor, below the camera walk
+				if (imu_m < still) camera_ok = cam_m <= still;
+				else camera_ok = mis <= std::max(still, 0.5 * imu_m);
+			}
+		}
 		bool reset = !hkf_.ok || !h.valid;
 		if (!reset) {
 			std::memcpy(hkf_.x, h.x, sizeof(h.x));
 			std::memcpy(hkf_.P, h.P, sizeof(h.P));
 			const double dx = z[0] - hkf_.x[0], dy = z[1] - hkf_.x[1], dz = z[2] - hkf_.x[2];
 			const double e = std::sqrt(dx * dx + dy * dy + dz * dz);
-			if (e > 0.25 || hkf_meas_t_ == 0 || t_us - hkf_meas_t_ > 500000) {
-				reset = true; // first fix, tracking was lost/restarted, or far off: start over here
+			const double along = dx * axis[0] + dy * axis[1] + dz * axis[2];
+			double across2 = e * e - along * along;
+			if (across2 < 0) across2 = 0;
+			const double across = std::sqrt(across2);
+			// A sideways miss the accelerometer also saw, a first fix, or a long gap restarts.
+			// A camera walk with the accelerometer at rest is not a restart: teleporting onto it
+			// was the jump. Look error alone does not restart either.
+			const bool gap = hkf_meas_t_ == 0 || t_us - hkf_meas_t_ > 500000;
+			if (gap || (across > 0.25 && camera_ok)) {
+				reset = true;
 				if (hkf_meas_t_ != 0) hkf_resets_++;
 			} else {
 				hkf_err_sum_ += e * e; hkf_err_max_ = std::max(hkf_err_max_, e); hkf_err_n_++;
+				hkf_along_sum_ += along * along;
+				hkf_across_sum_ += across2;
+				if (quiet) hkf_still_n_++;
 				Pipe("kf", t_us, {dx, dy, dz, hkf_.x[0], hkf_.x[1], hkf_.x[2], hkf_.x[3], hkf_.x[4], hkf_.x[5]});
-				hkf_.UpdatePos(z, sig);
+				// Hold only after the headset has been taken off and left still.
+				// A worn lean keeps taking camera fixes.
+				if (resting_.load()) {
+					const double keep_b[3] = {hkf_.x[6], hkf_.x[7], hkf_.x[8]};
+					const double zv[3] = {0, 0, 0};
+					hkf_.UpdateVel(zv, 0.02);
+					// The seconds after a hard move: the IMU says stopped, the cameras are still
+					// millimetres off, and this update was writing that tail into the accelerometer
+					// bias. It then stayed, and the IMU pulled against the cameras. A genuine rest,
+					// cameras already within 2 mm, still learns the real bias.
+					if (e > 0.002) {
+						hkf_.x[6] = keep_b[0];
+						hkf_.x[7] = keep_b[1];
+						hkf_.x[8] = keep_b[2];
+					}
+					hkf_zupt_n_++;
+				} else {
+					const double keep_b[3] = {hkf_.x[6], hkf_.x[7], hkf_.x[8]};
+					// Five cameras measure every axis. A confirmed fix uses the same tolerance
+					// sideways and along the look. The old 9 mm look tolerance was for the front
+					// pair alone, and it threw away real forward motion once the sides were in.
+					// An unconfirmed fix still keeps the wider look sigma and the speed term.
+					double sig_use = sig;
+					double sig_look = hkf_look_noise_.load() * 1e-3;
+					if (camera_ok) {
+						sig_use = hkf_cam_noise_.load() * 1e-3;
+						sig_look = sig_use;
+					}
+					// A small real movement (under about 1 cm/s). The cameras' few-millimetre
+					// wander still agrees with the accelerometer often enough to pass the gate;
+					// the same wider tolerance on both axes keeps that wander from stepping the view.
+					if (have_win && imu_m < 0.010) {
+						if (sig_use < 0.008) sig_use = 0.008;
+						if (sig_look < 0.008) sig_look = 0.008;
+					}
+					// A hard yaw smears the side cameras, and that is the axis that jumped
+					// (34 mm at ~440 deg/s). Above ~280 deg/s, trust sideways less.
+					if (std::fabs(h.w[1]) > 5.0 && sig_use < 0.020) sig_use = 0.020;
+					hkf_.UpdatePos(z, sig_use, axis, sig_look);
+					hkf_.x[6] = keep_b[0]; hkf_.x[7] = keep_b[1]; hkf_.x[8] = keep_b[2];
+				}
 			}
 		}
-		if (reset) hkf_.Init(z, v, sig, 0.1);
+		if (reset) {
+			hkf_.Init(z, v, sig, 0.1);
+			sh_p_[0] = z[0]; sh_p_[1] = z[1]; sh_p_[2] = z[2];
+			sh_v_[0] = sh_v_[1] = sh_v_[2] = 0;
+			sh_ok_ = true;
+			cz_n_ = 0;
+			cz_i_ = 0;
+			look_hist_n_ = look_hist_i_ = 0;
+			sp_now[0] = z[0]; sp_now[1] = z[1]; sp_now[2] = z[2];
+		}
 		hkf_meas_t_ = t_us;
 		std::memcpy(h.x, hkf_.x, sizeof(h.x));
 		std::memcpy(h.P, hkf_.P, sizeof(h.P));
 		h.valid = true;
-		// replay the samples after it
-		for (uint64_t j = k + 1; j < hs_n_; j++) {
+		{
+			CamZ &c = cz_[cz_i_];
+			c.t = t_us;
+			c.z[0] = z[0]; c.z[1] = z[1]; c.z[2] = z[2];
+			c.sp[0] = sp_now[0]; c.sp[1] = sp_now[1]; c.sp[2] = sp_now[2];
+			cz_i_ = (cz_i_ + 1) % kCZ;
+			if (cz_n_ < kCZ) cz_n_++;
+		}
+		// replay the samples after this one so the state at the newest sample includes the fix.
+		for (uint64_t j = k + 1; j < hs_ready_; j++) {
 			HSnap &s2 = hs_[j % kHS];
 			hkf_.Propagate(s2.R, s2.aw, s2.dt);
 			std::memcpy(s2.x, hkf_.x, sizeof(s2.x));
@@ -1774,19 +2529,32 @@ public:
 		if (nowc - hkf_log_ > std::chrono::seconds(10)) {
 			hkf_log_ = nowc;
 			if (hkf_err_n_)
-				Log("[deoculus head] position filter: camera vs IMU prediction avg %.1f mm, max %.1f mm over %d updates, %d restart(s) | accel bias %.3f %.3f %.3f m/s^2 | %s",
-				    1000 * std::sqrt(hkf_err_sum_ / hkf_err_n_), 1000 * hkf_err_max_, hkf_err_n_, hkf_resets_,
+				Log("[deoculus head] position filter: camera vs sensor avg %.1f mm (along look %.1f, across %.1f), max %.1f mm over %d updates (%d while still), %d camera fix(es) skipped, %d restart(s) | accel bias %.3f %.3f %.3f m/s^2 | %s",
+				    1000 * std::sqrt(hkf_err_sum_ / hkf_err_n_), 1000 * std::sqrt(hkf_along_sum_ / hkf_err_n_),
+				    1000 * std::sqrt(hkf_across_sum_ / hkf_err_n_), 1000 * hkf_err_max_, hkf_err_n_, hkf_still_n_, hkf_zupt_n_, hkf_resets_,
 				    hkf_.x[6], hkf_.x[7], hkf_.x[8], head_filter_.load() ? "in use" : "off (old bridge in use)");
-			hkf_err_sum_ = hkf_err_max_ = 0; hkf_err_n_ = 0; hkf_resets_ = 0;
+			hkf_err_sum_ = hkf_err_max_ = hkf_along_sum_ = hkf_across_sum_ = 0; hkf_err_n_ = hkf_still_n_ = 0; hkf_resets_ = hkf_zupt_n_ = 0;
 		}
 	}
-	// filter position/velocity (IMU point) at host time now_us; false if not tracking
+	// filter position/velocity of the motion sensor at host time now_us; false if not tracking.
+	// MakePose subtracts DeviceFromImu so the reported point is the headset origin.
 	bool HeadKFNow(int64_t now_us, Vec3 &p, Vec3 &v)
 	{
 		std::lock_guard<std::mutex> lk(hkf_mutex_);
+		if (slam_hold_) {
+			p = slam_hold_pos_;
+			v = {0, 0, 0};
+			return true;
+		}
+		if (resting_.load()) {
+			p = rest_pos_;
+			v = {0, 0, 0};
+			return true;
+		}
 		if (!hkf_.ok || hkf_meas_t_ == 0) return false;
 		AdvanceHeadKF();
-		double dt = (now_us - dev_->DeviceToHostUs(hkf_last_t_)) * 1e-6;
+		const int64_t base_t = hkf_prop_t_ ? hkf_prop_t_ : hkf_last_t_;
+		double dt = (now_us - dev_->DeviceToHostUs(base_t)) * 1e-6;
 		if (dt < 0) dt = 0;
 		if (dt > 0.03) dt = 0.03;
 		v = {hkf_.x[3], hkf_.x[4], hkf_.x[5]};
@@ -1831,6 +2599,7 @@ public:
 
 	void RunFrame()
 	{
+		UpdateFarImagePoint();
 		UpdateSlam();
 		CameraWatchdog();
 		RecordingCheck();
@@ -1860,19 +2629,37 @@ public:
 				    leds_->cam_corr_[4][0] * 190, leds_->cam_corr_[4][1] * 190);
 			}
 		}
+		if (cam_) {
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_cam_timing_ > std::chrono::seconds(2)) {
+				last_cam_timing_ = now;
+				std::string report = CamTimes().TakeReport();
+				size_t start = 0;
+				while (start < report.size()) {
+					size_t end = report.find('\n', start);
+					if (end == std::string::npos) end = report.size();
+					if (end > start) Log("%s", report.substr(start, end - start).c_str());
+					start = end + 1;
+				}
+			}
+		}
 		if (slam_ || cam_) {
 			auto now = std::chrono::steady_clock::now();
 			if (now - last_slam_stats_ > std::chrono::seconds(10)) {
 				last_slam_stats_ = now;
 				std::lock_guard<std::mutex> lk(slam_mutex_);
-				Log("[deoculus slam] camera frames %llu (slam %llu, bad %llu) | basalt imu %llu, frame sets %llu, poses %llu | "
-				    "pos %.3f %.3f %.3f | IMU vs camera orientation: mean %.2f max %.2f deg | latency %.0f ms",
+				uint64_t push_us = slam_ ? slam_->feed_us.load() : 0;
+				uint64_t push_max = slam_ ? slam_->feed_us_max.exchange(push_us) : 0;
+				Log("[deoculus slam] camera frames %llu (slam %llu, bad %llu) | basalt imu %llu, frame sets %llu, poses %llu, dropped %llu | "
+				    "push %.1f ms (worst %.1f) | pos %.3f %.3f %.3f | IMU vs camera orientation: mean %.2f max %.2f deg | latency %.0f ms",
 				    cam_ ? (unsigned long long)cam_->frames.load() : 0ULL,
 				    cam_ ? (unsigned long long)cam_->slam_frames.load() : 0ULL,
 				    cam_ ? (unsigned long long)cam_->bad_frames.load() : 0ULL,
 				    slam_ ? (unsigned long long)slam_->imu_pushed.load() : 0ULL,
 				    slam_ ? (unsigned long long)slam_->frames_pushed.load() : 0ULL,
-				    slam_ ? (unsigned long long)slam_->poses_out.load() : 0ULL, slam_pos_[0], slam_pos_[1],
+				    slam_ ? (unsigned long long)slam_->poses_out.load() : 0ULL,
+				    slam_ ? (unsigned long long)slam_->frames_dropped.load() : 0ULL,
+				    push_us / 1000.0, push_max / 1000.0, slam_pos_[0], slam_pos_[1],
 				    slam_pos_[2], corr_n_ ? corr_sum_ / corr_n_ * 57.29578 : 0.0, corr_max_ * 57.29578,
 				    slam_t_us_ ? (std::chrono::duration_cast<std::chrono::microseconds>(
 				                      std::chrono::steady_clock::now().time_since_epoch()).count() -
@@ -1973,11 +2760,30 @@ private:
 			JsonNumber(j, "head_filter", hf);
 			if ((hf > 0.5) != head_filter_.load()) Log("[deoculus] head position filter: %s", hf > 0.5 ? "on" : "off (old bridge)");
 			head_filter_ = hf > 0.5;
-			double an = 0.1, cn = 3.0;
+			double an = 0.1, cn = 3.0, ln = 25.0;
 			JsonNumber(j, "head_filter_accel_noise", an);
 			JsonNumber(j, "head_filter_camera_noise_mm", cn);
+			JsonNumber(j, "head_filter_look_noise_mm", ln);
+			const double cn_use = std::max(0.5, std::min(30.0, cn));
+			const double ln_use = std::max(5.0, std::min(80.0, ln));
+			if (!hkf_noise_logged_ || std::fabs(cn_use - hkf_cam_noise_.load()) > 0.05 ||
+			    std::fabs(ln_use - hkf_look_noise_.load()) > 0.05)
+				Log("[deoculus head] while moving, camera position is %.1f mm across and %.1f mm along the look. While still, the look distance is not used and velocity is measured as stopped",
+				    cn_use, ln_use);
+			hkf_noise_logged_ = true;
 			hkf_accel_noise_ = std::max(0.01, std::min(2.0, an));
-			hkf_cam_noise_ = std::max(0.5, std::min(30.0, cn));
+			hkf_cam_noise_ = cn_use;
+			hkf_look_noise_ = ln_use;
+		}
+		{
+			double fi = 100; // metres; 0 = SteamVR's own 2 m sheet (see UpdateFarImagePoint)
+			JsonNumber(j, "far_image_m", fi);
+			far_image_m_ = fi <= 0 ? 0 : std::max(1.0, std::min(1000.0, fi));
+		}
+		{
+			double rm = 1;
+			JsonNumber(j, "room_map", rm);
+			room_on_ = rm > 0.5;
 		}
 		double ef = eye_forward_, sp = slam_position_ ? 1 : 0;
 		JsonNumber(j, "eye_forward_m", ef);
@@ -2035,6 +2841,18 @@ private:
 			JsonNumber(j, "controller_dots", cd);
 			if ((cd > 0.5) != g_controller_dots.load()) Log("[deoculus] controller frames with 2-4 LEDs: %s", cd > 0.5 ? "used" : "ignored");
 			g_controller_dots = cd > 0.5;
+			const char *rot_key[2][3] = {
+				{"ctrl_left_rot_x_deg", "ctrl_left_rot_y_deg", "ctrl_left_rot_z_deg"},
+				{"ctrl_right_rot_x_deg", "ctrl_right_rot_y_deg", "ctrl_right_rot_z_deg"},
+			};
+			for (int s = 0; s < 2; s++)
+				for (int a = 0; a < 3; a++) {
+					double deg = 0;
+					JsonNumber(j, rot_key[s][a], deg);
+					if (deg < -180) deg = -180;
+					if (deg > 180) deg = 180;
+					g_ctrl_rot_deg[s][a] = deg;
+				}
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
 			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
@@ -2086,6 +2904,10 @@ private:
 	std::chrono::steady_clock::time_point scale_log_{};
 	std::mutex opt_mutex_;
 	OptPose opt_[2];
+	// Room position held while a controller's IMU says it is still. See OnControllerFrame.
+	bool hold_ok_[2] = {false, false};
+	int hold_miss_[2] = {0, 0};
+	Vec3 hold_pw_[2]{};
 	std::chrono::steady_clock::time_point last_led_stats_{};
 	std::unique_ptr<RiftSDevice> dev_;
 	// camera-based position tracking
@@ -2106,14 +2928,44 @@ private:
 	Vec3 slam_home_;               // first camera-tracked head position (runaway check)
 	bool slam_home_set_ = false, runaway_ = false, tilt_log_pending_ = false;
 	int64_t runaway_since_us_ = 0;
+	std::atomic<bool> resting_{false};
+	bool rest_screen_off_ = false;
+	Vec3 rest_pos_{};
 	bool worn_prev_ = true;
-	bool restart_when_still_ = false, check_after_on_ = false, off_pos_ok_ = false;
+	bool restart_when_still_ = false, restart_runaway_ = false, check_after_on_ = false, off_pos_ok_ = false;
+	bool slam_hold_ = false;
+	Vec3 slam_hold_pos_{};
+	void BeginSlamHold()
+	{
+		Vec3 held{};
+		bool have = false;
+		{
+			std::lock_guard<std::mutex> lk(slam_mutex_);
+			if (slam_have_pos_) {
+				held = {slam_pos_[0], slam_pos_[1], slam_pos_[2]};
+				have = true;
+			}
+		}
+		if (!have) return;
+		std::lock_guard<std::mutex> lk(hkf_mutex_);
+		slam_hold_pos_ = held;
+		slam_hold_ = true;
+		if (hkf_.ok) {
+			hkf_.x[0] = held.x;
+			hkf_.x[1] = held.y;
+			hkf_.x[2] = held.z;
+			hkf_.x[3] = hkf_.x[4] = hkf_.x[5] = 0;
+		}
+	}
+	char runaway_why_[160] = {};
+	std::chrono::steady_clock::time_point feat_log_{};
 	Vec3 off_pos_;
 	std::chrono::steady_clock::time_point restart_wait_since_{};
 	std::chrono::steady_clock::time_point off_since_{};
 	std::unique_ptr<RiftSCamera> cam_;
 	std::vector<uint8_t> cam_buf_[5];
-	int64_t cam_epoch_offset_us_ = 0;
+	std::atomic<int64_t> cam_epoch_offset_us_{0};
+	std::mutex dump_frame_mu_;
 	int dump_left_ = 0;
 	bool dump_ctrl_only_ = false;
 	std::chrono::steady_clock::time_point cam_start_{}, cam_last_frame_time_{}, cam_last_action_{};
@@ -2134,6 +2986,7 @@ private:
 	double corr_sum_ = 0, corr_max_ = 0;
 	uint64_t corr_n_ = 0;
 	std::chrono::steady_clock::time_point last_slam_stats_{};
+	std::chrono::steady_clock::time_point last_cam_timing_{};
 	bool recentered_ = false;
 	std::chrono::steady_clock::time_point first_valid_{}, last_tuning_check_{};
 	std::mutex lens_mutex_;
@@ -2146,6 +2999,11 @@ private:
 	std::chrono::steady_clock::time_point last_scan_update_{};
 	uint64_t scan_updates_ = 0;
 	bool scan_live_ = false;
+	VRInputComponentHandle_t far_point_ = k_ulInvalidInputComponentHandle;
+	std::atomic<double> far_image_m_{100.0};
+	double far_applied_m_ = -1;
+	EVRInputError far_err_ = VRInputError_None;
+	std::chrono::steady_clock::time_point far_sent_{};
 	float frustum_[2][4] = {};
 	std::string tuning_path_;
 	std::string tuning_last_;
@@ -2181,6 +3039,10 @@ public:
 			in->CreateBooleanComponent(c, "/input/y/click", &h_[kB]);
 			in->CreateBooleanComponent(c, "/input/y/touch", &h_[kBT]);
 			in->CreateBooleanComponent(c, "/input/application_menu/click", &h_[kMenu]);
+			// SteamVR's Oculus Touch dashboard binding listens to the left system path.
+			// The physical Oculus button is on the right controller, so that press is
+			// reported here as well.
+			in->CreateBooleanComponent(c, "/input/system/click", &h_[kSystem]);
 		} else {
 			in->CreateBooleanComponent(c, "/input/a/click", &h_[kA]);
 			in->CreateBooleanComponent(c, "/input/a/touch", &h_[kAT]);
@@ -2305,11 +3167,15 @@ public:
 	// readers (SteamVR's driver loop, the LED tracker) only ever take this short lock
 	std::mutex pub_mutex_;
 	ekf::Filter::Snap pub_;
+	int rest_held_pub_ = 0;
+	double rest_held_max_pub_ = 0;
 	void Publish()
 	{
 		ekf::Filter::Snap n = filt_.MakeSnap();
 		std::lock_guard<std::mutex> lk(pub_mutex_);
 		pub_ = n;
+		rest_held_pub_ = filt_.rest_held;
+		rest_held_max_pub_ = filt_.rest_held_max;
 	}
 	ekf::Filter::Snap GetPub()
 	{
@@ -2449,8 +3315,14 @@ public:
 		o = ekf::sub(o, rp);
 		R = ekf::mm(ekf::expso3(ekf::scl(rr, -1)), R);
 		p.vecPosition[0] = o.x; p.vecPosition[1] = o.y; p.vecPosition[2] = o.z;
-		p.vecVelocity[0] = v.x; p.vecVelocity[1] = v.y; p.vecVelocity[2] = v.z;
-		p.vecAngularVelocity[0] = w.x; p.vecAngularVelocity[1] = w.y; p.vecAngularVelocity[2] = w.z;
+		if (sn.still) {
+			// SteamVR extrapolates from this velocity. A resting controller must report none.
+			p.vecVelocity[0] = p.vecVelocity[1] = p.vecVelocity[2] = 0;
+			p.vecAngularVelocity[0] = p.vecAngularVelocity[1] = p.vecAngularVelocity[2] = 0;
+		} else {
+			p.vecVelocity[0] = v.x; p.vecVelocity[1] = v.y; p.vecVelocity[2] = v.z;
+			p.vecAngularVelocity[0] = w.x; p.vecAngularVelocity[1] = w.y; p.vecAngularVelocity[2] = w.z;
+		}
 		// rotation matrix -> quaternion
 		const double *m = R.m;
 		double tr = m[0] + m[4] + m[8], qw, qx, qy, qz;
@@ -2465,14 +3337,14 @@ public:
 			std::lock_guard<std::mutex> lk(pub_mutex_);
 			if (fe_n_) {
 				auto &st = sn.s;
-				Log("[deoculus] %s controller filter: camera vs prediction avg %.1f mm, max %.1f mm | learned gyro offset %.4f %.4f %.4f, accel offset %.3f %.3f %.3f | rejected %d, relocks %d",
+				Log("[deoculus] %s controller filter: camera vs prediction avg %.1f mm, max %.1f mm | learned gyro offset %.4f %.4f %.4f, accel offset %.3f %.3f %.3f | rejected %d, relocks %d | rest held %d (max %.1f mm)",
 				    side_ == 0 ? "left" : "right", 1000 * fe_sum_ / fe_n_, 1000 * fe_max_, st.bg.x, st.bg.y, st.bg.z, st.ba.x, st.ba.y,
-				    st.ba.z, fe_rej_, fe_rel_);
+				    st.ba.z, fe_rej_, fe_rel_, rest_held_pub_, 1000 * rest_held_max_pub_);
 				// a healthy stretch (plenty of fixes, small prediction errors, no re-lock): its learned
 				// offsets are trustworthy - keep them for next session, and give the accelerometer
 				// offset to the controller's own tilt estimate too
 				const bool healthy = fe_n_ >= 60 && fe_sum_ / fe_n_ < 0.010 && fe_max_ < 0.10 && fe_rel_ == rel_prev_ &&
-				                     ekf::nrm(st.ba) < 1.5 && ekf::nrm(st.bg) < 0.05;
+				                     ekf::nrm(st.ba) < 1.5 && ekf::nrm(st.bg) < 0.05 && !sn.still;
 				rel_prev_ = fe_rel_;
 				if (healthy) SaveOffsets(st.bg, st.ba);
 				fe_sum_ = fe_max_ = 0; fe_n_ = 0;
@@ -2773,6 +3645,9 @@ public:
 			p.vecAngularVelocity[2] = st.angular_vel.z;
 		}
 		p.willDriftInYaw = true;
+		// Tracking stays in the LED-model frame. SteamVR draws the Rift S mesh in the
+		// render-model frame, so only the pose sent out is converted.
+		ApplyRenderModel(p);
 		last_pose_ = p;
 		{
 			// snapshot of the position estimate for PredictAt (camera thread)
@@ -2789,7 +3664,13 @@ public:
 		bool js_t = (f & 0x04) || ((f & 0x40) && !(f & (0x01 | 0x02)));
 		in->UpdateBooleanComponent(h_[kA], (st.buttons & 0x01) != 0, 0);
 		in->UpdateBooleanComponent(h_[kB], (st.buttons & 0x02) != 0, 0);
-		in->UpdateBooleanComponent(h_[kMenu], (st.buttons & 0x08) != 0, 0);
+		bool menu = (st.buttons & 0x08) != 0;
+		in->UpdateBooleanComponent(h_[kMenu], menu, 0);
+		if (side_ == RiftSControllers::kLeft) {
+			// One click of the right Oculus button opens or closes the SteamVR dashboard.
+			ControllerState rst = hmd_->Controllers()->Get(RiftSControllers::kRight);
+			in->UpdateBooleanComponent(h_[kSystem], (rst.buttons & 0x08) != 0, 0);
+		}
 		in->UpdateBooleanComponent(h_[kAT], ax_t, 0);
 		in->UpdateBooleanComponent(h_[kBT], by_t, 0);
 		in->UpdateScalarComponent(h_[kTrig], Clamp01(st.trigger), 0);
@@ -2815,7 +3696,74 @@ private:
 		Quat r = Mul(Mul(q, Quat{0, v.x, v.y, v.z}), Quat{q.w, -q.x, -q.y, -q.z});
 		return {r.x, r.y, r.z};
 	}
-	enum { kA, kAT, kB, kBT, kMenu, kTrig, kTrigC, kTrigT, kGrip, kGripC, kJX, kJY, kJC, kJT, kHaptic, kCount };
+	// LED-model frame -> SteamVR render-model frame. R maps an LED vector into the
+	// render frame. origin is the render-model origin in the LED frame, metres.
+	// Fit from the factory LED ring and the SteamVR mesh, then the owner's rotation
+	// check: left -4, +1.5, +6.5 deg and right -4, -0.5, -12.5 deg, X then Y then Z.
+	void ApplyRenderModel(DriverPose_t &p) const
+	{
+		static const double kR[2][9] = {
+			{0.995921, -0.068441, -0.058791, 0.088512, 0.867476, 0.489542, 0.017495, -0.492749, 0.869996},
+			{0.999896, -0.014071, -0.003143, 0.013830, 0.874477, 0.484868, -0.004074, -0.484862, 0.874581},
+		};
+		static const Vec3 kOrigin[2] = {{-0.00003, 0.03716, -0.03506}, {0.00001, 0.03701, -0.03487}};
+		const int s = side_ == RiftSControllers::kLeft ? 0 : 1;
+		const double *m = kR[s];
+		// q_world_render = q_world_led * q(R^T)
+		const double rt[9] = {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+		const double tr = rt[0] + rt[4] + rt[8];
+		Quat qc{};
+		if (tr > 0) {
+			double s4 = std::sqrt(tr + 1) * 2;
+			qc = {0.25 * s4, (rt[7] - rt[5]) / s4, (rt[2] - rt[6]) / s4, (rt[3] - rt[1]) / s4};
+		} else if (rt[0] > rt[4] && rt[0] > rt[8]) {
+			double s4 = std::sqrt(1 + rt[0] - rt[4] - rt[8]) * 2;
+			qc = {(rt[7] - rt[5]) / s4, 0.25 * s4, (rt[1] + rt[3]) / s4, (rt[2] + rt[6]) / s4};
+		} else if (rt[4] > rt[8]) {
+			double s4 = std::sqrt(1 + rt[4] - rt[0] - rt[8]) * 2;
+			qc = {(rt[2] - rt[6]) / s4, (rt[1] + rt[3]) / s4, 0.25 * s4, (rt[5] + rt[7]) / s4};
+		} else {
+			double s4 = std::sqrt(1 + rt[8] - rt[0] - rt[4]) * 2;
+			qc = {(rt[3] - rt[1]) / s4, (rt[2] + rt[6]) / s4, (rt[5] + rt[7]) / s4, 0.25 * s4};
+		}
+		Quat q{p.qRotation.w, p.qRotation.x, p.qRotation.y, p.qRotation.z};
+		Vec3 w_led{p.vecAngularVelocity[0], p.vecAngularVelocity[1], p.vecAngularVelocity[2]};
+		Vec3 off = Rot(q, kOrigin[s]);
+		Vec3 ww = Rot(q, w_led);
+		p.vecPosition[0] += off.x;
+		p.vecPosition[1] += off.y;
+		p.vecPosition[2] += off.z;
+		p.vecVelocity[0] += ww.y * off.z - ww.z * off.y;
+		p.vecVelocity[1] += ww.z * off.x - ww.x * off.z;
+		p.vecVelocity[2] += ww.x * off.y - ww.y * off.x;
+		Quat qo = Mul(q, qc);
+		p.qRotation.w = qo.w; p.qRotation.x = qo.x; p.qRotation.y = qo.y; p.qRotation.z = qo.z;
+		p.vecAngularVelocity[0] = m[0] * w_led.x + m[1] * w_led.y + m[2] * w_led.z;
+		p.vecAngularVelocity[1] = m[3] * w_led.x + m[4] * w_led.y + m[5] * w_led.z;
+		p.vecAngularVelocity[2] = m[6] * w_led.x + m[7] * w_led.y + m[8] * w_led.z;
+		// Tuner offset, applied in the render-model frame after the fixed conversion.
+		const double dx = g_ctrl_rot_deg[s][0].load() * 3.14159265358979 / 180.0;
+		const double dy = g_ctrl_rot_deg[s][1].load() * 3.14159265358979 / 180.0;
+		const double dz = g_ctrl_rot_deg[s][2].load() * 3.14159265358979 / 180.0;
+		if (dx != 0 || dy != 0 || dz != 0) {
+			const double cx = std::cos(dx / 2), sx = std::sin(dx / 2);
+			const double cy = std::cos(dy / 2), sy = std::sin(dy / 2);
+			const double cz = std::cos(dz / 2), sz = std::sin(dz / 2);
+			// local X, then Y, then Z
+			Quat qx{cx, sx, 0, 0}, qy{cy, 0, sy, 0}, qz{cz, 0, 0, sz};
+			Quat extra = Mul(Mul(qx, qy), qz);
+			Quat q1{p.qRotation.w, p.qRotation.x, p.qRotation.y, p.qRotation.z};
+			Quat q2 = Mul(q1, extra);
+			p.qRotation.w = q2.w; p.qRotation.x = q2.x; p.qRotation.y = q2.y; p.qRotation.z = q2.z;
+			Vec3 wr{p.vecAngularVelocity[0], p.vecAngularVelocity[1], p.vecAngularVelocity[2]};
+			Quat inv{extra.w, -extra.x, -extra.y, -extra.z};
+			Vec3 wb = Rot(inv, wr);
+			p.vecAngularVelocity[0] = wb.x;
+			p.vecAngularVelocity[1] = wb.y;
+			p.vecAngularVelocity[2] = wb.z;
+		}
+	}
+	enum { kA, kAT, kB, kBT, kMenu, kSystem, kTrig, kTrigC, kTrigT, kGrip, kGripC, kJX, kJY, kJC, kJT, kHaptic, kCount };
 	int side_;
 	RiftSHmd *hmd_;
 	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
@@ -2881,11 +3829,17 @@ public:
 			Log("[deoculus] TrackedDeviceAdded failed");
 			return VRInitError_Driver_Failed;
 		}
+#if defined(_WIN32)
+		LaunchDeoculusMenu();
+#endif
 		return VRInitError_None;
 	}
 	void Cleanup() override
 	{
-		if (hmd_) hmd_->StopUsb();
+		if (hmd_) {
+			hmd_->RemoveFarImagePoint();
+			hmd_->StopUsb();
+		}
 		delete hmd_;
 		hmd_ = nullptr;
 		VR_CLEANUP_SERVER_DRIVER_CONTEXT();

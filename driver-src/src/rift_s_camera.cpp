@@ -1,8 +1,10 @@
 #include "rift_s_camera.h"
+#include "cam_timing.h"
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #if defined(_WIN32)
@@ -47,6 +49,10 @@ bool RiftSCamera::Start()
 {
 	if (running_) return true;
 	running_ = true;
+	ctrl_stop_ = false;
+	ctrl_pending_ = false;
+	ctrl_busy_ = false;
+	ctrl_thread_ = std::thread(&RiftSCamera::RunCtrl, this);
 	thread_ = std::thread(&RiftSCamera::Run, this);
 	return true;
 }
@@ -54,6 +60,54 @@ bool RiftSCamera::Start()
 void RiftSCamera::Stop()
 {
 	if (running_.exchange(false) && thread_.joinable()) thread_.join();
+	{
+		std::lock_guard<std::mutex> lock(ctrl_mu_);
+		ctrl_stop_ = true;
+	}
+	ctrl_cv_.notify_all();
+	if (ctrl_thread_.joinable()) ctrl_thread_.join();
+}
+
+void RiftSCamera::HandOffCtrl(const RiftSFrameData &meta, std::vector<uint8_t> &img, int width, int height)
+{
+	std::lock_guard<std::mutex> lock(ctrl_mu_);
+	if (ctrl_busy_ || ctrl_pending_) {
+		ctrl_dropped_++;
+		if (ctrl_dropped_ == 1 || ctrl_dropped_ % 30 == 0)
+			Log("controller frame dropped, previous frame still processing (%llu)", (unsigned long long)ctrl_dropped_);
+		return;
+	}
+	ctrl_meta_ = meta;
+	ctrl_img_.swap(img);
+	ctrl_w_ = width;
+	ctrl_h_ = height;
+	ctrl_pending_ = true;
+	ctrl_cv_.notify_one();
+}
+
+void RiftSCamera::RunCtrl()
+{
+	Log("controller frames run off the camera thread");
+	for (;;) {
+		RiftSFrameData meta;
+		int w = 0, h = 0;
+		{
+			std::unique_lock<std::mutex> lock(ctrl_mu_);
+			ctrl_cv_.wait(lock, [this] { return ctrl_pending_ || ctrl_stop_; });
+			if (!ctrl_pending_) break;
+			meta = ctrl_meta_;
+			w = ctrl_w_;
+			h = ctrl_h_;
+			ctrl_pending_ = false;
+			ctrl_busy_ = true;
+		}
+		if (on_ctrl_frame_ && !ctrl_img_.empty())
+			on_ctrl_frame_(meta, ctrl_img_.data(), w, h, w);
+		{
+			std::lock_guard<std::mutex> lock(ctrl_mu_);
+			ctrl_busy_ = false;
+		}
+	}
 }
 
 #if defined(_WIN32)
@@ -128,11 +182,14 @@ void RiftSCamera::Run()
 		DWORD stream, flags;
 		LONGLONG ts;
 		IMFSample *s = nullptr;
+		const int64_t t_read = CamNowUs();
 		if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &s))) {
 			Log("camera read failed - closing it and looking for it again");
 			break;
 		}
+		CamTimes().Add(kCamRead, CamNowUs() - t_read);
 		if (!s) continue;
+		const int64_t t_copy = CamNowUs();
 		IMFMediaBuffer *buf = nullptr;
 		s->ConvertToContiguousBuffer(&buf);
 		BYTE *p;
@@ -143,12 +200,19 @@ void RiftSCamera::Run()
 		buf->Unlock();
 		buf->Release();
 		s->Release();
+		CamTimes().Add(kCamCopy, CamNowUs() - t_copy);
 		frames++;
 		RiftSFrameData meta;
-		if (!big_enough || !ParseFrameData(img.data(), lw, H, lw, meta)) { bad_frames++; continue; }
+		const int64_t t_parse = CamNowUs();
+		if (!big_enough || !ParseFrameData(img.data(), lw, H, lw, meta)) {
+			CamTimes().Add(kCamParse, CamNowUs() - t_parse);
+			bad_frames++;
+			continue;
+		}
+		CamTimes().Add(kCamParse, CamNowUs() - t_parse);
 		if (!(meta.frame_type & 0x80)) {
 			ctrl_frames++;
-			if (on_ctrl_frame_) on_ctrl_frame_(meta, img.data(), lw, H, lw);
+			if (on_ctrl_frame_) HandOffCtrl(meta, img, lw, H);
 		}
 		if ((meta.frame_type & 0x80) && on_frame_) {
 			slam_frames++;

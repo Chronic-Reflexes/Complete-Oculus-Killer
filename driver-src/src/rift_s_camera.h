@@ -3,10 +3,13 @@
 // Monado's rift_s_camera.c) and hand SLAM-exposure frames to a callback.
 #pragma once
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #pragma pack(push, 1)
 struct RiftSFrameData {
@@ -57,11 +60,23 @@ public:
 
 private:
 	void Run();
+	void RunCtrl();
+	void HandOffCtrl(const RiftSFrameData &meta, std::vector<uint8_t> &img, int width, int height);
 	void Log(const char *fmt, ...);
 	LogFn log_;
 	FrameFn on_frame_;
 	FrameFn on_ctrl_frame_;
 	std::thread thread_;
+	std::thread ctrl_thread_;
+	std::mutex ctrl_mu_;
+	std::condition_variable ctrl_cv_;
+	std::vector<uint8_t> ctrl_img_;
+	RiftSFrameData ctrl_meta_{};
+	int ctrl_w_ = 0, ctrl_h_ = 0;
+	bool ctrl_pending_ = false;
+	bool ctrl_busy_ = false;
+	bool ctrl_stop_ = false;
+	uint64_t ctrl_dropped_ = 0;
 	std::atomic<bool> running_{false};
 	std::atomic<bool> opened_{false};
 };

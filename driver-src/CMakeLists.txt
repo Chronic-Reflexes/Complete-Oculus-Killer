@@ -11,12 +11,15 @@ FetchContent_Declare(hidapi
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(hidapi)
 
-add_library(driver_deoculus SHARED src/driver_main.cpp src/rift_s_device.cpp src/rift_s_camera.cpp src/slam_tracker.cpp src/rift_s_controllers.cpp src/constellation.cpp)
-target_include_directories(driver_deoculus PRIVATE include src)
+add_library(driver_deoculus SHARED src/driver_main.cpp src/rift_s_device.cpp src/rift_s_camera.cpp src/slam_tracker.cpp src/rift_s_controllers.cpp src/constellation.cpp src/vk_blob.cpp)
+target_include_directories(driver_deoculus PRIVATE include src "C:/VulkanSDK/1.4.363.0/Include")
 target_link_libraries(driver_deoculus PRIVATE hidapi::hidapi mfplat mf mfreadwrite mfuuid ole32)
 target_compile_definitions(driver_deoculus PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 set_target_properties(driver_deoculus PROPERTIES PREFIX "")
 set(OUT ${CMAKE_CURRENT_SOURCE_DIR}/../driver/deoculus/bin/win64)
+if(DEOCULUS_DLL_DIR)
+  set(OUT ${DEOCULUS_DLL_DIR})
+endif()
 foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
   set_target_properties(driver_deoculus PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_${cfg} ${OUT}

@@ -13,8 +13,9 @@
 		"frustum_margin": 1.0,
 		"use_measured_lens": true,
 		"slam_enabled": true,
-		"slam_cam_count": 2,
+		"slam_cam_count": 5,
 		"distortion_mesh_resolution": 128,
-		"controllers_enabled": true
+		"controllers_enabled": true,
+		"hidden_area": false
 	}
 }
