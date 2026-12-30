@@ -68,6 +68,9 @@ After changing the code, only step 2 is needed, with SteamVR closed.
 
 ## Credits
 
+Made by **[Chronic-Reflexes](https://github.com/Chronic-Reflexes)**: the idea, the direction, and all the testing in the headset.
+Most of the code was written with **Claude** (Anthropic).
+
 The Rift S USB protocol comes from **OpenHMD** and **Monado** (Jan Schmidt's Rift S work). Camera tracking is
 **Basalt**, in Monado's version. The release also contains OpenCV, oneTBB, {fmt} and zlib; their licences are in
 the zip. Not affiliated with Meta.
