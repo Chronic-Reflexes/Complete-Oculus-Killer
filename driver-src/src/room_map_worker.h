@@ -5,6 +5,11 @@
 // Everything is expressed as a "link": the heading and shift that turn Basalt's own coordinates into
 // room coordinates. The driver only asks for it (Request) when its position is in doubt: at start,
 // after a Basalt restart and when the headset is put back on. It never jumps in the middle of play.
+//
+// While playing, Basalt's position slides by millimetres a minute (it only remembers its last few
+// pictures), and full-body trackers, which hang on fixed base stations, come apart from the player.
+// Steer() gives the link averaged over many recognised pictures; the driver follows it so slowly
+// that it can't be seen.
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -107,6 +112,14 @@ public:
 		*r = result_;
 		return true;
 	}
+	// The average link of the last half minute, once enough pictures went into it.
+	bool Steer(Link *l)
+	{
+		std::lock_guard<std::mutex> lk(m_);
+		if (!steer_ok_ || steer_gen_ != gen_ || steer_request_ != request_ || wanted_) return false;
+		*l = steer_;
+		return true;
+	}
 	size_t Views() const { return n_views_.load(); }
 	bool Idle() { std::lock_guard<std::mutex> l(m_); return stage_ == 0 && !busy_; }
 
@@ -134,14 +147,20 @@ private:
 	bool quit_ = false, busy_ = false, wanted_ = false, linked_ = false, have_result_ = false;
 	double worn_wait_ = 0;
 	Result result_;
+	Link steer_;
+	bool steer_ok_ = false;
+	int steer_gen_ = 0, steer_request_ = 0;
 	std::atomic<size_t> n_views_{0};
 	// worker only
 	roommap::RoomMap map_;
-	Link link_, cand_;
+	Link link_, cand_, avg_; // avg_: link_ smoothed over many pictures
+	int avg_n_ = 0, avg_odd_ = 0;
 	int link_gen_ = 0, link_request_ = -1, link_frame_ = 0, cand_gen_ = 0, cand_frame_ = -1;
 	bool link_ok_ = false, cand_ok_ = false, dirty_ = false;
 	int64_t last_fix_t_ = 0, last_add_t_ = 0, last_t_ = 0, cand_t_ = 0;
-	double alone_ = 0, drift_max_ = 0;
+	double alone_ = 0, drift_max_ = 0, gap_ = 0, moved_ = 0, turned_ = 0;
+	Link first_;
+	int first_gen_ = 0, first_request_ = -1;
 	int checks_ = 0, hits_ = 0;
 	std::chrono::steady_clock::time_point saved_ = std::chrono::steady_clock::now(), stat_ = saved_;
 
@@ -183,7 +202,7 @@ private:
 			const auto now = std::chrono::steady_clock::now();
 			if (dirty_ && now - saved_ > std::chrono::seconds(30)) SaveMap();
 			if (now - stat_ > std::chrono::seconds(60) && checks_ > 0) {
-				Log("[deoculus room] %zu views, recognised %d of %d checks, tracking drifted at most %.1f cm from the map", map_.views.size(), hits_, checks_, drift_max_ * 100);
+				Log("[deoculus room] %zu views, recognised %d of %d checks, at most %.1f cm between one picture and the player's position; averaged %.1f cm now, slide corrected %.1f cm / %.2f deg since start", map_.views.size(), hits_, checks_, drift_max_ * 100, gap_ * 100, moved_ * 100, turned_ * 57.29578);
 				stat_ = now;
 				checks_ = hits_ = 0;
 				drift_max_ = 0;
@@ -197,6 +216,25 @@ private:
 		if (map_.Save(path_)) dirty_ = false;
 		else Log("[deoculus room] could not save the room map");
 	}
+	void Average(const Link &c, roommap::V3 p, int inliers)
+	{
+		using namespace roommap;
+		if (avg_n_ > 0) {
+			double y;
+			if (Apart(c, avg_, p, &y) > 0.15 || y > 0.05) {
+				if (++avg_odd_ < 5) return;
+				avg_n_ = 0; // the average is what's wrong
+			}
+		}
+		avg_odd_ = 0;
+		if (avg_n_ == 0) { avg_ = c; avg_n_ = 1; return; }
+		avg_n_ = std::min(avg_n_ + 1, kAverage);
+		const double k = std::min(1.0, inliers / 80.0) / avg_n_ * (avg_n_ < kAverage ? 1 : 1.5);
+		const V3 was = RotY(avg_.yaw) * p + avg_.off, is = RotY(c.yaw) * p + c.off, to = was + (is - was) * k;
+		avg_.yaw = Wrap(avg_.yaw + k * Wrap(c.yaw - avg_.yaw));
+		avg_.off = to - RotY(avg_.yaw) * p;
+	}
+	static constexpr int kAverage = 15, kSteerFrom = 6; // pictures (one every 2 s)
 	void Work(const Shot &s)
 	{
 		using namespace roommap;
@@ -207,6 +245,7 @@ private:
 			link_gen_ = s.gen;
 			link_request_ = s.request;
 			alone_ = 0;
+			avg_n_ = avg_odd_ = 0;
 		}
 		const double dt = std::max(0.0, std::min(1.0, (s.t - last_t_) * 1e-6));
 		last_t_ = s.t;
@@ -246,6 +285,7 @@ private:
 					map_.Merge(from, to, yaw, b.off - RotY(yaw) * a.off);
 					Log("[deoculus room] joined two parts of the room map");
 					if (from == link_frame_) link_ = c;
+					avg_n_ = 0;
 					link_frame_ = to;
 					cand_ok_ = false;
 					dirty_ = true;
@@ -256,6 +296,7 @@ private:
 					}
 					link_ = c;
 					link_frame_ = frame;
+					Average(c, s.p, fix.inliers);
 				}
 				link_ok_ = true;
 				last_fix_t_ = s.t;
@@ -274,6 +315,7 @@ private:
 				if (id > 0) Log("[deoculus room] nothing familiar in sight - mapping this as a new part of the room");
 				fresh = true; // the current position becomes this part's own: nothing to correct
 				link_ = s.now;
+				avg_n_ = 0;
 				link_frame_ = id;
 				link_ok_ = true;
 				last_fix_t_ = s.t;
@@ -281,20 +323,34 @@ private:
 			}
 		}
 		// Remember this view if the map doesn't know it well yet and the position is trustworthy.
-		if (link_ok_ && s.worn && s.calm && s.front >= 20 && f.stereo >= RoomMap::kMinPoints && fix.inliers < 60 &&
+		if (link_ok_ && s.worn && s.calm && s.front >= 20 && f.stereo >= RoomMap::kMinPoints &&
+		    (fix.inliers < 60 || (avg_n_ >= kSteerFrom && !map_.Near(RotY(avg_.yaw) * s.q, RotY(avg_.yaw) * s.p + avg_.off, link_frame_))) &&
 		    (s.t - last_add_t_ > 1000000 || s.t < last_add_t_) && s.t - last_fix_t_ < 60000000 && (!fix.ok || sure)) {
-			const bool measured = sure && fix.inliers >= 40;
-			const M3 R = measured ? fix.R : RotY(link_.yaw) * s.q;
-			const V3 p = measured ? fix.p : RotY(link_.yaw) * s.p + link_.off;
+			// the average knows the place better than one picture does
+			const bool settled = avg_n_ >= kSteerFrom;
+			const bool measured = !settled && sure && fix.inliers >= 40;
+			const Link &at = settled ? avg_ : link_;
+			const M3 R = measured ? fix.R : RotY(at.yaw) * s.q;
+			const V3 p = measured ? fix.p : RotY(at.yaw) * s.p + at.off;
 			if (map_.Add(f, R, p, link_frame_)) {
 				last_add_t_ = s.t;
 				dirty_ = true;
 				n_views_ = map_.views.size();
 			}
 		}
+		if (avg_n_ > 0) {
+			double y;
+			gap_ = Apart(avg_, s.now, s.p, &y);
+			if (first_gen_ != s.gen || first_request_ != s.request) { first_ = s.now; first_gen_ = s.gen; first_request_ = s.request; }
+			moved_ = Apart(first_, s.now, s.p, &turned_);
+		}
 		std::lock_guard<std::mutex> l(m_);
 		if (s.gen != gen_ || s.request != request_) return;
 		linked_ = link_ok_;
+		steer_ = avg_;
+		steer_ok_ = link_ok_ && avg_n_ >= kSteerFrom && s.t - last_fix_t_ < 60000000;
+		steer_gen_ = s.gen;
+		steer_request_ = s.request;
 		if (!wanted_) return;
 		if (fresh) {
 			wanted_ = false;

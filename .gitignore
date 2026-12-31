@@ -53,3 +53,4 @@ repo-export/
 /_to_delete/
 /backups/
 driver/deoculus/slam/camera_pointing.txt*
+driver/deoculus/slam/room-log.txt

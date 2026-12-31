@@ -273,7 +273,15 @@ public:
 				if (leds_) lights_ = std::make_unique<LightMap>([](const std::string &msg) { Log("%s", msg.c_str()); });
 			}
 			// Room map: recognises the room after the headset was off or SteamVR restarted.
-			room_ = std::make_unique<RoomMapWorker>([](const std::string &m) { Log("%s", m.c_str()); }, DriverRoot() + "\\slam\\room_map.bin");
+			std::remove((DriverRoot() + "\\slam\\room-log.txt").c_str());
+			room_ = std::make_unique<RoomMapWorker>([](const std::string &m) {
+				Log("%s", m.c_str());
+				// also next to the map, a few lines a minute, new for every start
+				if (FILE *f = std::fopen((DriverRoot() + "\\slam\\room-log.txt").c_str(), "a")) {
+					std::fprintf(f, "%.0f %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), m.c_str());
+					std::fclose(f);
+				}
+			}, DriverRoot() + "\\slam\\room_map.bin");
 			if (room_->Start(DriverRoot() + "\\slam\\rifts_calib_5.json",
 			                 [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); })) {
 				room_->Request(false);
@@ -1933,6 +1941,30 @@ public:
 		hkf_meas_t_ = 0; // the position filter starts again at the new place instead of gliding there
 		return true;
 	}
+	// While playing: follow the room map's averaged answer, so slowly that it can't be seen (a little
+	// faster while the head moves). Holds the player still against trackers on base stations.
+	int64_t steer_t_ = 0;
+	double steer_p_[3] = {};
+	void SteerToRoom(int64_t t_us, const Vec3 &pc)
+	{
+		const double dt = (t_us - steer_t_) * 1e-6;
+		const double mx = pc.x - steer_p_[0], my = pc.y - steer_p_[1], mz = pc.z - steer_p_[2];
+		steer_t_ = t_us;
+		steer_p_[0] = pc.x; steer_p_[1] = pc.y; steer_p_[2] = pc.z;
+		RoomMapWorker::Link l;
+		if (!room_ || !room_on_.load() || !worn_prev_ || realign_pos_ || dt <= 0 || dt > 0.2 || !room_->Steer(&l)) return;
+		const double speed = std::min(1.0, std::sqrt(mx * mx + my * my + mz * mz) / dt);
+		const roommap::V3 p{pc.x, pc.y, pc.z}, old{slam_pos_off_.x, slam_pos_off_.y, slam_pos_off_.z};
+		const roommap::V3 was = roommap::RotY(slam_yaw_) * p + old, d = roommap::RotY(l.yaw) * p + l.off - was;
+		const double n = roommap::Len(d), turn = std::remainder(l.yaw - slam_yaw_, 2 * 3.14159265358979);
+		if (!std::isfinite(n) || !std::isfinite(turn)) return;
+		const double go = std::min(n / 5, 0.002 + 0.02 * speed) * dt;                          // m
+		const double ty = std::min(std::fabs(turn) / 5, 0.0005 + 0.002 * speed) * dt; // rad
+		const roommap::V3 to = n > 1e-6 ? was + d * (go / n) : was;
+		slam_yaw_ = std::remainder(slam_yaw_ + (turn > 0 ? ty : -ty), 2 * 3.14159265358979);
+		const roommap::V3 off = to - roommap::RotY(slam_yaw_) * p;
+		slam_pos_off_ = {off.x, off.y, off.z};
+	}
 	WornSpot worn_spot_;
 	static double SteadySeconds(std::chrono::steady_clock::time_point t)
 	{
@@ -2132,6 +2164,7 @@ public:
 			}
 		}
 		const bool room_moved = ApplyRoomFix(pc);
+		if (!room_moved) SteerToRoom(t_us, pc);
 		const Quat Y{std::cos(slam_yaw_ / 2), 0, std::sin(slam_yaw_ / 2), 0};
 		Quat target = QMul(Y, qc);
 		if (tilt_log_pending_) {

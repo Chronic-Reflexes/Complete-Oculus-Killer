@@ -426,19 +426,50 @@ public:
 		std::sort(order.begin(), order.end());
 		if (around && order.size() > 12) order.resize(12);
 		Fix best;
+		std::vector<Fix> good;
 		for (const auto &o : order) {
 			const Fix f = Against(q, Rq, o.second);
+			if (Good(f)) good.push_back(f);
 			if (f.inliers > best.inliers) best = f;
-			if (best.inliers >= 150) break; // no doubt left
+			if (!around && best.inliers >= 150) break; // no doubt left
 		}
-		best.ok = best.inliers >= kMinInliers && best.tilt < kMaxTilt && best.inliers * 10 >= best.matches * 3;
+		best.ok = Good(best);
 		if (best.ok) {
 			View &v = views[(size_t)best.view];
 			v.hits++;
 			v.stamp = ++stamp_;
 		}
+		if (best.ok && around) {
+			// Small camera calibration errors shift the answer the more, the further away the matched
+			// view was taken. So use every view that agrees, the nearest ones most.
+			const Fix top = best;
+			double sw = 0, sy = 0;
+			V3 sp;
+			for (const Fix &f : good) {
+				const View &v = views[(size_t)f.view];
+				const double turn = YawBetween(f.R, top.R), d = Len(f.p - v.p), a = 0.6 * YawBetween(v.R, f.R);
+				if (v.frame_id != views[(size_t)top.view].frame_id || std::fabs(turn) > 0.05 || Len(f.p - top.p) > 0.12) continue;
+				const double w = std::min(f.inliers, 150) / (0.01 + d * d + a * a);
+				sw += w;
+				sy += w * turn;
+				sp = sp + (f.p - top.p) * w;
+			}
+			if (sw > 0) {
+				best.p = top.p + sp * (1 / sw);
+				best.R = RotY(sy / sw) * top.R;
+			}
+		}
 		return best;
 	}
+
+	// Is there a view of this place already (0.3 m, 20 deg)?
+	bool Near(const M3 &R, V3 p, int frame_id) const
+	{
+		for (const View &v : views)
+			if (v.frame_id == frame_id && Len(v.p - p) < 0.3 && std::fabs(YawBetween(v.R, R)) < 0.35) return true;
+		return false;
+	}
+	static bool Good(const Fix &f) { return f.inliers >= kMinInliers && f.tilt < kMaxTilt && f.inliers * 10 >= f.matches * 3; }
 
 	bool Add(const Frame &q, const M3 &R, V3 p, int frame_id)
 	{
