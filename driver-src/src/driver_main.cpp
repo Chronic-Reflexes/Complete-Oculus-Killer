@@ -16,6 +16,7 @@
 #include "head_kf.h"
 #include "steady.h"
 #include "worn_spot.h"
+#include "stick_center.h"
 #include "room_map_worker.h"
 #include <array>
 #include <condition_variable>
@@ -148,6 +149,7 @@ std::atomic<bool> g_controller_dots{true};
 std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 = every camera's dots go to the filter, 0 = one fitted pose
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
+std::atomic<double> g_stick_deadzone{0.08}; // tuning.json "stick_deadzone" (live): smallest thumbstick dead zone; 0 = raw stick, no drift correction
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 // Extra rotation of the drawn controller, degrees, in the render-model frame. [side][x, y, z].
 std::atomic<double> g_ctrl_rot_deg[2][3]{};
@@ -2917,6 +2919,9 @@ private:
 			JsonNumber(j, "camera_blend", cbl);
 			if ((cbl > 0.5) != g_camera_blend.load()) Log("[deoculus] controller cameras: %s", cbl > 0.5 ? "blended in the filter" : "one fitted pose (previous method)");
 			g_camera_blend = cbl > 0.5;
+			double sdz = 0.08;
+			JsonNumber(j, "stick_deadzone", sdz);
+			g_stick_deadzone = std::max(0.0, std::min(0.25, sdz));
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
 			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
@@ -3751,13 +3756,45 @@ public:
 		in->UpdateBooleanComponent(h_[kTrigT], (f & (0x08 | 0x80)) != 0 || st.trigger > 0.05f, 0);
 		in->UpdateScalarComponent(h_[kGrip], Clamp01(st.grip), 0);
 		in->UpdateBooleanComponent(h_[kGripC], st.grip > 0.7f, 0);
-		in->UpdateScalarComponent(h_[kJX], st.stick_x, 0);
-		in->UpdateScalarComponent(h_[kJY], st.stick_y, 0);
+		double jx = st.stick_x, jy = st.stick_y;
+		if (st.online && st.device_id) FixStick(st, (f & (0x04 | 0x40)) != 0 || stick, &jx, &jy);
+		in->UpdateScalarComponent(h_[kJX], (float)jx, 0);
+		in->UpdateScalarComponent(h_[kJY], (float)jy, 0);
 		in->UpdateBooleanComponent(h_[kJC], stick, 0);
 		in->UpdateBooleanComponent(h_[kJT], js_t || stick, 0);
 	}
 
 private:
+	// Thumbstick drift (stick_center.h), learned per controller and kept in controllers\stick_<id>.txt
+	StickCenter stick_fix_;
+	uint64_t stick_id_ = 0;
+	std::chrono::steady_clock::time_point stick_saved_{};
+	void FixStick(const ControllerState &st, bool thumb, double *x, double *y)
+	{
+		char fn[80];
+		std::snprintf(fn, sizeof(fn), "\\controllers\\stick_%016llx.txt", (unsigned long long)st.device_id);
+		if (stick_id_ != st.device_id) {
+			stick_id_ = st.device_id;
+			stick_fix_ = StickCenter();
+			if (FILE *f = std::fopen((DriverRoot() + fn).c_str(), "r")) {
+				double cx, cy, sp;
+				int n;
+				if (std::fscanf(f, "%lf %lf %lf %d", &cx, &cy, &sp, &n) == 4 && stick_fix_.Set(cx, cy, sp, n))
+					Log("[deoculus] %s thumbstick: rests at %.3f %.3f, dead zone %.3f", side_ == 0 ? "left" : "right", cx, cy,
+					    stick_fix_.Zone(g_stick_deadzone.load()));
+				std::fclose(f);
+			}
+		}
+		const auto now = std::chrono::steady_clock::now();
+		const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+		if (!stick_fix_.Update(t, st.stick_x, st.stick_y, thumb, g_stick_deadzone.load(), x, y)) return;
+		if (stick_fix_.rests > 5 && now - stick_saved_ < std::chrono::seconds(20)) return;
+		stick_saved_ = now;
+		if (FILE *f = std::fopen((DriverRoot() + fn).c_str(), "w")) {
+			std::fprintf(f, "%.5f %.5f %.5f %d\n", stick_fix_.cx, stick_fix_.cy, stick_fix_.spread, std::min(stick_fix_.rests, 1000));
+			std::fclose(f);
+		}
+	}
 	static float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 	static Quat Mul(const Quat &a, const Quat &b)
 	{
