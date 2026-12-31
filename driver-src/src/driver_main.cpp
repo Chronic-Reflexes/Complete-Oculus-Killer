@@ -17,6 +17,8 @@
 #include "steady.h"
 #include "worn_spot.h"
 #include "stick_center.h"
+#include "base_finder.h"
+#include "space_align.h"
 #include "room_map_worker.h"
 #include <array>
 #include <condition_variable>
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -149,6 +152,7 @@ std::atomic<bool> g_controller_dots{true};
 std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 = every camera's dots go to the filter, 0 = one fitted pose
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
+std::atomic<bool> g_base_align{false}; // tuning.json "base_align" (live): 1 = find the 2.0 base stations in the camera pictures and log how far head tracking slides against them (measures only)
 std::atomic<double> g_stick_deadzone{0.08}; // tuning.json "stick_deadzone" (live): smallest thumbstick dead zone; 0 = raw stick, no drift correction
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 // Extra rotation of the drawn controller, degrees, in the render-model frame. [side][x, y, z].
@@ -548,6 +552,100 @@ public:
 		Log("[deoculus] controller recording started (%d s)", secs);
 	}
 
+	// ---- base stations in the camera pictures (base_finder.h, space_align.h) ----
+	// Measures only: slam\\base-log.txt says which stations the headset sees and how far head tracking
+	// has slid against them since the first answer. Nothing is moved.
+	std::mutex bases_mutex_;
+	std::map<int, SpaceAlign::P> bases_known_; // channel -> position SteamVR has for it
+	BaseFinder base_finder_;
+	SpaceAlign base_align_;
+	SpaceAlign::Fit base_first_;
+	SpaceAlign::P base_ref_;
+	int64_t base_solve_t_ = 0, base_log_t_ = 0;
+	int base_rays_ = 0;
+	void BaseLog(const std::string &s, bool fresh = false)
+	{
+		Log("%s", ("[deoculus bases] " + s).c_str());
+		if (FILE *f = std::fopen((DriverRoot() + "\\slam\\base-log.txt").c_str(), fresh ? "w" : "a")) {
+			std::fprintf(f, "%s\n", s.c_str());
+			std::fclose(f);
+		}
+	}
+	void LookForBases(int64_t t_us, const Vec3 &head, const Mat3d &R)
+	{
+		if (base_finder_.cam_axis.empty()) {
+			for (int c = 0; c < leds_->CamCount(); c++) base_finder_.cam_axis.push_back(leds_->CamAxis(c));
+			BaseLog("looking for base stations", true);
+		}
+		std::vector<BaseFinder::Sighting> seen;
+		base_finder_.Add(t_us, head, R, leds_->lights, &seen);
+		for (const auto &s : seen) base_align_.Add(t_us, s.channel, {s.o.x, s.o.y, s.o.z}, {s.d.x, s.d.y, s.d.z});
+		base_rays_ += (int)seen.size();
+		if (t_us - base_solve_t_ < 2000000 && t_us >= base_solve_t_) return;
+		base_solve_t_ = t_us;
+		{
+			std::lock_guard<std::mutex> lk(bases_mutex_);
+			base_align_.bases = bases_known_;
+		}
+		const SpaceAlign::Fit f = base_align_.Solve();
+		if (f.ok && !base_first_.ok) {
+			base_first_ = f;
+			base_ref_ = SpaceAlign::Undo(f, {head.x, head.y, head.z});
+		}
+		if (t_us - base_log_t_ < 10000000 && t_us >= base_log_t_) return;
+		base_log_t_ = t_us;
+		std::string ch;
+		for (int c = 1; c <= BaseFinder::kChannels; c++) if (base_finder_.Channels() >> (c - 1) & 1) ch += " " + std::to_string(c);
+		char b[400];
+		if (f.ok) {
+			const SpaceAlign::P a = SpaceAlign::Apply(base_first_, base_ref_), n = SpaceAlign::Apply(f, base_ref_);
+			std::snprintf(b, sizeof(b), "%.0f s: sees channel%s, %d rays; slid since the start: %.1f %.1f %.1f cm, turned %.2f deg (sure to %.1f cm, rays miss by %.2f deg)",
+			              t_us * 1e-6, ch.empty() ? "s: none" : ch.c_str(), base_rays_, (n.x - a.x) * 100, (n.y - a.y) * 100, (n.z - a.z) * 100,
+			              std::remainder(f.yaw - base_first_.yaw, 6.283185307179586) * 57.29578, f.sd_pos * 100, f.rms * 57.29578);
+		} else {
+			std::snprintf(b, sizeof(b), "%.0f s: sees channel%s, %d rays from %d lights; no answer yet (%d stations usable, SteamVR lists %d)", t_us * 1e-6,
+			              ch.empty() ? "s: none" : ch.c_str(), base_rays_, base_finder_.Lights(), f.bases, (int)base_align_.bases.size());
+		}
+		base_rays_ = 0;
+		BaseLog(b);
+	}
+	// RunFrame: where SteamVR's lighthouse driver says the base stations are
+	void UpdateBases()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		if (!g_base_align.load() || now - bases_asked_ < std::chrono::seconds(5)) return;
+		bases_asked_ = now;
+		std::vector<TrackedDevicePose_t> raw(k_unMaxTrackedDeviceCount);
+		VRServerDriverHost()->GetRawTrackedDevicePoses(0, raw.data(), (uint32_t)raw.size());
+		std::map<int, SpaceAlign::P> found;
+		std::string list;
+		for (uint32_t i = 0; i < raw.size(); i++) {
+			if (!raw[i].bDeviceIsConnected || !raw[i].bPoseIsValid) continue;
+			const auto c = VRProperties()->TrackedDeviceToPropertyContainer(i);
+			if (VRProperties()->GetInt32Property(c, Prop_DeviceClass_Int32) != TrackedDeviceClass_TrackingReference) continue;
+			const std::string label = VRProperties()->GetStringProperty(c, Prop_ModeLabel_String);
+			const auto &m = raw[i].mDeviceToAbsoluteTracking.m;
+			const int ch = std::atoi(label.c_str());
+			if (ch >= 1 && ch <= BaseFinder::kChannels) found[ch] = {m[0][3], m[1][3], m[2][3]};
+			char b[120];
+			std::snprintf(b, sizeof(b), " [\"%s\" at %.2f %.2f %.2f]", label.c_str(), m[0][3], m[1][3], m[2][3]);
+			list += b;
+		}
+		std::lock_guard<std::mutex> lk(bases_mutex_);
+		if (list != bases_listed_) {
+			bases_listed_ = list;
+			Log("[deoculus bases] SteamVR's base stations:%s", list.empty() ? " none" : list.c_str());
+			if (FILE *f = std::fopen((DriverRoot() + "\\slam\\base-stations.txt").c_str(), "w")) {
+				std::fprintf(f, "%s\n", list.c_str());
+				std::fclose(f);
+			}
+		}
+		bases_known_ = found;
+	}
+
+	std::string bases_listed_;
+	std::chrono::steady_clock::time_point bases_asked_{};
+
 	// Controller-exposure frame: find the controllers' LEDs and solve their poses (constellation).
 	void OnControllerFrame(const RiftSFrameData &m, const uint8_t *img, int w, int h, int stride)
 	{
@@ -626,6 +724,7 @@ public:
 			CamSpan process(kCtrlProcess);
 			leds_->ProcessFrame(img, w, h, stride, m.slam_exposure, frame_us, R_hw, cw, hint, hint_R);
 		}
+		if (g_base_align.load()) LookForBases(frame_us, p_imu, R_wh);
 		const int64_t t_after = CamNowUs();
 		PublishStatus();
 		// frames with only 2-4 LEDs of a controller: its dots go to the filter one by one
@@ -2955,6 +3054,9 @@ private:
 			double sdz = 0.08;
 			JsonNumber(j, "stick_deadzone", sdz);
 			g_stick_deadzone = std::max(0.0, std::min(0.25, sdz));
+			double bal = 0;
+			JsonNumber(j, "base_align", bal);
+			g_base_align = bal > 0.5;
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
 			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
@@ -3996,6 +4098,7 @@ public:
 	{
 		if (hmd_) {
 			hmd_->RunFrame();
+			hmd_->UpdateBases();
 			if (auto *cs = hmd_->Controllers()) {
 				for (int side = 0; side < 2; side++) {
 					if (!touch_[side] && cs->Get(side).online) {

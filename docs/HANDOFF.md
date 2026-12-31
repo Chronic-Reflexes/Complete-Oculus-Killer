@@ -70,6 +70,21 @@ recognise the room. `room_map.h` (features, stereo distance, matching; no OpenCV
   are packed by `room-map-test/pack.py`; that folder holds pictures of the room, never commit it.
 - Log lines start with `[deoculus room]`.
 
+**Base stations in the headset's cameras (branch `openhouse`; measures only, off by default).** 2.0 base
+stations show up in the camera pictures as sharp dots that blink with their rotor speed (50.05-54.11 Hz, one
+speed per channel), so the pictures tell which station it is. Checked on a 90 s recording: channel 2, no other.
+Saved controller-exposure pictures show two stations at once (front pair; left side + top camera).
+- `base_finder.h` recognises them, `space_align.h` works out heading + shift between head tracking and the base
+  stations' room from the rays (needs 2 stations). Simulated: trackers within ~1.2 cm (median) with 2 stations,
+  ~0.6 cm with 4, no matter how long head tracking slides. Not yet run on the headset.
+- `base_align: 1` in `tuning.json` turns it on. Writes `slam/base-log.txt` (every 10 s) and
+  `slam/base-stations.txt` (positions and labels SteamVR gives). Moves nothing.
+- Station positions come from SteamVR's lighthouse driver, so openhouse (github.com/YusufOzmen01/openhouse,
+  MIT, a drop-in replacement for that driver) isn't needed for this. It would work the same way.
+- Unknown until it runs: whether stock SteamVR puts the channel number in the station's mode label, and
+  whether Space Calibrator shifts the station positions too.
+- Next: publish the headset and controllers in the base stations' room, steered slowly like the room map.
+
 **Still open**
 - Two head poses ~44 m off (~1 ms) seen once in a recording as tracking left its rest state; probably a race.
 - While leaning, the per-frame view position is ~1 mm rms off a smooth path (spikes 5-6 mm); 0.08 mm on Meta.

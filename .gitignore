@@ -54,3 +54,5 @@ repo-export/
 /backups/
 driver/deoculus/slam/camera_pointing.txt*
 driver/deoculus/slam/room-log.txt
+driver/deoculus/slam/base-log.txt
+driver/deoculus/slam/base-stations.txt
