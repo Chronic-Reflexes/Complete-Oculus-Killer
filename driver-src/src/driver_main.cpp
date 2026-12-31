@@ -18,6 +18,7 @@
 #include "worn_spot.h"
 #include "stick_center.h"
 #include "hand_link.h"
+#include "hand_skeleton.h"
 #include "room_map_worker.h"
 #include <array>
 #include <condition_variable>
@@ -175,7 +176,8 @@ std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
 std::atomic<bool> g_hand_tracking{false}; // tuning.json "hand_tracking" (live): bare hands work whenever the cameras see them and no controller is in use (hand_link.h)
-std::atomic<double> g_hand_pitch{39}; // tuning.json "hand_pitch_deg" (live): how far up the controller looks in a hand that points ahead
+std::atomic<bool> g_hand_devices{true}; // tuning.json "hand_devices" (live): 1 = bare hands are SteamVR hand devices with real fingers, 0 = they stand in for the Touch controllers
+std::atomic<double> g_hand_pitch{39}; // tuning.json "hand_pitch_deg" (live, only with hand_devices 0): how far up the controller looks in a hand that points ahead
 std::atomic<double> g_stick_deadzone{0.08}; // tuning.json "stick_deadzone" (live): smallest thumbstick dead zone; 0 = raw stick, no drift correction
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 // Extra rotation of the drawn controller, degrees, in the render-model frame. [side][x, y, z].
@@ -2048,6 +2050,8 @@ public:
 			hands_look_ = look;
 			hands_.Want(look);
 			hand_[0] = hand_[1] = hands::Smooth();
+			real_[0].Reset();
+			real_[1].Reset();
 			hand_in_[0] = hand_in_[1] = false;
 		}
 		bool on = false;
@@ -2080,6 +2084,11 @@ public:
 		for (int s = 0; s < 2; s++) {
 			hands::V p;
 			hands::Q r;
+			if (raw[s].found) {
+				hands::V j[21];
+				for (int i = 0; i < 21; i++) j[i] = hands::V{o.x, o.y, o.z} + hands::Rot(q, hands::V{raw[s].j[i][0], raw[s].j[i][1], raw[s].j[i][2]});
+				real_[s].Add(host, j, raw[s]);
+			}
 			if (!raw[s].found || !hands::AsController(raw[s], s, g_hand_pitch.load(), &p, &r)) continue;
 			hand_[s].Add(host, hands::V{o.x, o.y, o.z} + hands::Rot(q, p), hands::Mul(q, r), raw[s]);
 		}
@@ -2089,15 +2098,34 @@ public:
 	bool HandFor(int side, hands::Smooth *h, bool *seen)
 	{
 		std::lock_guard<std::mutex> lk(hands_mutex_);
-		if (!hands_on_ || !hand_in_[side] || !hand_[side].ok) return false;
+		if (g_hand_devices.load() || !hands_on_ || !hand_in_[side] || !hand_[side].ok) return false;
 		*h = hand_[side];
 		const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		*seen = now - h->t < 500000;
 		return true;
 	}
 
+	// Bare hands are in use as devices of their own (class RiftSHand); the controllers step back.
+	bool RealHands()
+	{
+		std::lock_guard<std::mutex> lk(hands_mutex_);
+		return hands_on_ && g_hand_devices.load();
+	}
+	// This hand for its own device. False: not in sight.
+	bool RealHand(int side, hands::Hand::Out *out)
+	{
+		const DriverPose_t h = HeadPose();
+		std::lock_guard<std::mutex> lk(hands_mutex_);
+		const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		hands::Hand &r = real_[side];
+		if (!hands_on_ || !g_hand_devices.load() || !hand_in_[side] || !r.ok || now - r.t > 500000) return false;
+		*out = r.Show(now, hands::Pose{{h.vecPosition[0], h.vecPosition[1], h.vecPosition[2]}, {h.qRotation.w, h.qRotation.x, h.qRotation.y, h.qRotation.z}});
+		return true;
+	}
+
 	std::mutex hands_mutex_;
 	hands::Link hands_;
+	hands::Hand real_[2] = {hands::Hand(0), hands::Hand(1)};
 	hands::Smooth hand_[2];
 	bool hands_on_ = false, hands_look_ = false, hand_in_[2] = {}, hand_press_[2] = {};
 	double hand_turn_[2] = {};
@@ -3102,10 +3130,12 @@ private:
 			double sdz = 0.08;
 			JsonNumber(j, "stick_deadzone", sdz);
 			g_stick_deadzone = std::max(0.0, std::min(0.25, sdz));
-			double ht = 0, hp = 39;
+			double ht = 0, hp = 39, hd = 1;
 			JsonNumber(j, "hand_tracking", ht);
 			JsonNumber(j, "hand_pitch_deg", hp);
+			JsonNumber(j, "hand_devices", hd);
 			g_hand_tracking = ht > 0.5;
+			g_hand_devices = hd > 0.5;
 			g_hand_pitch = std::max(-90.0, std::min(90.0, hp));
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
@@ -3670,6 +3700,12 @@ public:
 	void Update()
 	{
 		if (id_ == k_unTrackedDeviceIndexInvalid) return;
+		if (hmd_->RealHands()) {
+			if (!away_) StepBack();
+			away_ = true;
+			return;
+		}
+		away_ = false;
 		{
 			hands::Smooth h;
 			bool seen;
@@ -3958,6 +3994,21 @@ public:
 	}
 
 private:
+	// Bare hands have devices of their own now: this controller is not there, and nothing on it is pressed.
+	bool away_ = false;
+	void StepBack()
+	{
+		DriverPose_t p = {};
+		p.qWorldFromDriverRotation.w = p.qDriverFromHeadRotation.w = p.qRotation.w = 1;
+		p.result = TrackingResult_Running_OutOfRange;
+		VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+		auto in = VRDriverInput();
+		for (int i : {(int)kA, (int)kAT, (int)kB, (int)kBT, (int)kMenu, (int)kTrigC, (int)kTrigT, (int)kGripC, (int)kJC, (int)kJT})
+			in->UpdateBooleanComponent(h_[i], false, 0);
+		if (side_ == RiftSControllers::kLeft) in->UpdateBooleanComponent(h_[kSystem], false, 0);
+		for (int i : {(int)kTrig, (int)kGrip, (int)kJX, (int)kJY}) in->UpdateScalarComponent(h_[i], 0, 0);
+		hand_trig_ = hand_grip_ = false;
+	}
 	// A bare hand in place of this controller (hand_link.h): pinch = trigger, fist = grip.
 	void UpdateFromHand(const hands::Smooth &h, bool seen)
 	{
@@ -4154,6 +4205,136 @@ void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds
 	static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los, rays, rms_px, led_model);
 }
 
+// ---------------------------------------------------------------------------------------
+// A bare hand as a SteamVR device of its own, with every finger: the same kind of device as Steam Link's
+// tracked hands (their input profile comes with SteamVR), so games that know real hands get them. Only
+// connected while bare hands are in use; the Touch controllers are away then (RiftSTouch::StepBack).
+class RiftSHand : public ITrackedDeviceServerDriver
+{
+public:
+	RiftSHand(int side, RiftSHmd *hmd) : side_(side), hmd_(hmd) {}
+
+	EVRInitError Activate(uint32_t id) override
+	{
+		id_ = id;
+		const bool left = side_ == 0;
+		auto c = VRProperties()->TrackedDeviceToPropertyContainer(id);
+		const auto str = [&](ETrackedDeviceProperty p, const std::string &v) { VRProperties()->SetStringProperty(c, p, v.c_str()); };
+		str(Prop_TrackingSystemName_String, "deoculus");
+		str(Prop_ManufacturerName_String, "de-oculus");
+		str(Prop_ModelNumber_String, left ? "Rift S Hand (Left)" : "Rift S Hand (Right)");
+		str(Prop_ControllerType_String, "svl_hand_interaction_augmented");
+		str(Prop_InputProfilePath_String, "{vrlink}/input/svl_hand_interaction_augmented_input_profile.json");
+		str(Prop_RegisteredDeviceType_String, left ? "deoculus/hand_left" : "deoculus/hand_right");
+		str(Prop_RenderModelName_String, "{vrlink}/rendermodels/shuttlecock");
+		const std::string icon = left ? "{vrlink}/icons/left_handtracking" : "{vrlink}/icons/right_handtracking";
+		str(Prop_NamedIconPathDeviceOff_String, icon + "_off.png");
+		str(Prop_NamedIconPathDeviceSearching_String, icon + "_searching.gif");
+		str(Prop_NamedIconPathDeviceSearchingAlert_String, icon + "_searching_alert.gif");
+		str(Prop_NamedIconPathDeviceReady_String, icon + "_ready.png");
+		str(Prop_NamedIconPathDeviceReadyAlert_String, icon + "_ready_alert.png");
+		str(Prop_NamedIconPathDeviceNotReady_String, icon + "_error.png");
+		str(Prop_NamedIconPathDeviceStandby_String, icon + "_standby.png");
+		VRProperties()->SetInt32Property(c, Prop_ControllerRoleHint_Int32, left ? TrackedControllerRole_LeftHand : TrackedControllerRole_RightHand);
+		VRProperties()->SetInt32Property(c, Prop_ControllerHandSelectionPriority_Int32, -1); // a controller in use goes first
+		VRProperties()->SetUint64Property(c, Prop_CurrentUniverseId_Uint64, 0xDE0C);
+		VRProperties()->SetBoolProperty(c, Prop_DeviceProvidesBatteryStatus_Bool, false);
+
+		auto in = VRDriverInput();
+		int bad = 0;
+		const auto check = [&](EVRInputError e) { bad = e != VRInputError_None ? (int)e : bad; };
+		check(in->CreateSkeletonComponent(c, left ? "/input/skeleton/left" : "/input/skeleton/right", left ? "/skeleton/hand/left" : "/skeleton/hand/right",
+		                                  "/pose/raw", VRSkeletalTracking_Full, nullptr, 0, &skeleton_));
+		static const char *const kPinch[4] = {"/input/index_pinch/value", "/input/middle_pinch/value", "/input/ring_pinch/value", "/input/pinky_pinch/value"};
+		for (int i = 0; i < 4; i++) check(in->CreateScalarComponent(c, kPinch[i], &pinch_[i], VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided));
+		check(in->CreateScalarComponent(c, "/input/grip/value", &grip_, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided));
+		check(in->CreateBooleanComponent(c, "/input/index_point/touch", &point_));
+		if (left) check(in->CreateBooleanComponent(c, "/input/system/click", &system_)); // the profile has it on the left only
+		check(in->CreatePoseComponent(c, "/pose/tip", &tip_pose_));
+		check(in->CreatePoseComponent(c, "/pose/grip", &grip_pose_));
+		check(in->CreateHapticComponent(c, "/output/haptic", &haptic_));
+		// SteamVR wants a hand right away, or it stays frozen
+		hands::Skeleton s;
+		hands::OpenHand(side_, &s);
+		check(Fingers(s));
+		Log("[deoculus hands] %s hand added as device %u%s%d", left ? "left" : "right", id, bad ? ", input error " : ", inputs ok ", bad);
+		return VRInitError_None;
+	}
+	void Deactivate() override { id_ = k_unTrackedDeviceIndexInvalid; }
+	void EnterStandby() override {}
+	void *GetComponent(const char *) override { return nullptr; }
+	void DebugRequest(const char *, char *resp, uint32_t size) override { if (size) resp[0] = 0; }
+	DriverPose_t GetPose() override { return pose_; }
+
+	void Update()
+	{
+		if (id_ == k_unTrackedDeviceIndexInvalid) return;
+		const bool here = hmd_->RealHands();
+		hands::Hand::Out o;
+		const bool seen = here && hmd_->RealHand(side_, &o);
+		if (!here && !here_) return;
+		DriverPose_t p = seen ? DriverPose_t{} : pose_; // out of sight: stays where it was, not valid
+		p.qWorldFromDriverRotation.w = p.qDriverFromHeadRotation.w = 1;
+		if (!seen) {
+			if (p.qRotation.w == 0 && p.qRotation.x == 0 && p.qRotation.y == 0 && p.qRotation.z == 0) p.qRotation.w = 1;
+			for (int i = 0; i < 3; i++) p.vecVelocity[i] = p.vecAngularVelocity[i] = 0;
+		} else {
+			p.vecPosition[0] = o.raw.p.x; p.vecPosition[1] = o.raw.p.y; p.vecPosition[2] = o.raw.p.z;
+			p.qRotation.w = o.raw.q.w; p.qRotation.x = o.raw.q.x; p.qRotation.y = o.raw.q.y; p.qRotation.z = o.raw.q.z;
+			p.vecVelocity[0] = o.vel.x; p.vecVelocity[1] = o.vel.y; p.vecVelocity[2] = o.vel.z;
+			p.vecAngularVelocity[0] = o.spin.x; p.vecAngularVelocity[1] = o.spin.y; p.vecAngularVelocity[2] = o.spin.z;
+		}
+		p.deviceIsConnected = here;
+		p.poseIsValid = seen;
+		p.result = seen ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
+		here_ = here;
+		pose_ = p;
+		auto in = VRDriverInput();
+		if (seen) { // before the pose, so a new place never shows with old fingers
+			Fingers(o.skel);
+			const HmdMatrix34_t tip = Matrix(o.tip), grip = Matrix(o.grip);
+			in->UpdatePoseComponent(tip_pose_, &tip, 0);
+			in->UpdatePoseComponent(grip_pose_, &grip, 0);
+		}
+		VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+		if (!seen) o = hands::Hand::Out();
+		for (int i = 0; i < 4; i++) in->UpdateScalarComponent(pinch_[i], o.pinch[i], 0);
+		in->UpdateScalarComponent(grip_, o.fist, 0);
+		in->UpdateBooleanComponent(point_, o.point, 0);
+		if (side_ == 0) in->UpdateBooleanComponent(system_, o.system, 0);
+	}
+
+private:
+	EVRInputError Fingers(const hands::Skeleton &s)
+	{
+		VRBoneTransform_t b[31];
+		for (int i = 0; i < 31; i++) {
+			for (int k = 0; k < 3; k++) b[i].position.v[k] = s.b[i].p[k];
+			b[i].position.v[3] = 1;
+			b[i].orientation.w = s.b[i].q[0];
+			b[i].orientation.x = s.b[i].q[1];
+			b[i].orientation.y = s.b[i].q[2];
+			b[i].orientation.z = s.b[i].q[3];
+		}
+		const EVRInputError e = VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithController, b, 31);
+		const EVRInputError f = VRDriverInput()->UpdateSkeletonComponent(skeleton_, VRSkeletalMotionRange_WithoutController, b, 31);
+		return e != VRInputError_None ? e : f;
+	}
+	static HmdMatrix34_t Matrix(const hands::Pose &p)
+	{
+		const hands::V x = hands::Rot(p.q, {1, 0, 0}), y = hands::Rot(p.q, {0, 1, 0}), z = hands::Rot(p.q, {0, 0, 1});
+		return {{{(float)x.x, (float)y.x, (float)z.x, (float)p.p.x},
+		         {(float)x.y, (float)y.y, (float)z.y, (float)p.p.y},
+		         {(float)x.z, (float)y.z, (float)z.z, (float)p.p.z}}};
+	}
+	int side_;
+	RiftSHmd *hmd_;
+	uint32_t id_ = k_unTrackedDeviceIndexInvalid;
+	bool here_ = false;
+	DriverPose_t pose_ = {};
+	VRInputComponentHandle_t skeleton_ = k_ulInvalidInputComponentHandle, pinch_[4] = {}, grip_ = 0, point_ = 0, system_ = 0, tip_pose_ = 0, grip_pose_ = 0, haptic_ = 0;
+};
+
 class Provider : public IServerTrackedDeviceProvider
 {
 public:
@@ -4207,6 +4388,16 @@ public:
 					if (touch_[side]) touch_[side]->Update();
 				}
 			}
+			// both hands at once, the first time a bare hand takes over; they stay, switched off when not in use
+			const bool bare = hmd_->RealHands();
+			for (int side = 0; side < 2; side++) {
+				if (bare && !hand_[side]) {
+					hand_[side] = std::make_unique<RiftSHand>(side, hmd_);
+					if (!VRServerDriverHost()->TrackedDeviceAdded(side == 0 ? "DEOCULUS-HAND-L" : "DEOCULUS-HAND-R", TrackedDeviceClass_Controller, hand_[side].get()))
+						Log("[deoculus hands] SteamVR did not take the %s hand", side == 0 ? "left" : "right");
+				}
+				if (hand_[side]) hand_[side]->Update();
+			}
 		}
 		VREvent_t e;
 		while (VRServerDriverHost()->PollNextEvent(&e, sizeof(e))) {}
@@ -4218,6 +4409,7 @@ public:
 private:
 	RiftSHmd *hmd_ = nullptr;
 	std::unique_ptr<RiftSTouch> touch_[2];
+	std::unique_ptr<RiftSHand> hand_[2];
 };
 
 static Provider g_provider;
