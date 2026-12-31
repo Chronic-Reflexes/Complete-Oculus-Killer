@@ -102,6 +102,8 @@ struct Params {
 	double gate = 60.0;          // reject fixes whose Mahalanobis distance exceeds this
 	double relock_m = 0.25;      // a fix further than this from the estimate restarts the filter (if repeated)
 	double dot_sigma = 0.004;    // single LED dot: direction noise (rad), times its distance
+	double cam_sigma = 0.003;    // error all dots of one camera share (pointing, lens model; rad): more dots from
+	                             // the same camera don't average it away, a second camera does
 	double dot_gate = 16.0;      // a dot further than this (Mahalanobis, 2 dof) from its LED's prediction is skipped
 	double mono_depth_k = 0.02;  // one-camera fix: distance noise = k * range^2 (m; 5 mm at 0.5 m, 2 cm at 1 m).
 	                             // Measured: 2.7 mm (68%) at 0.5 m once the controller-frame crop was right;
@@ -203,7 +205,9 @@ public:
 
 	// One LED dot seen by one camera: the camera ray (world origin + unit direction) and which LED
 	// it is (its position in the LED-model frame).
-	struct Dot { V3 o, d, led; };
+	// trust: 0..1, how much to believe the dot (falls toward the edge of its camera's image);
+	// cam: which camera saw it.
+	struct Dot { V3 o, d, led; double trust = 1; int cam = 0; };
 	// A camera frame with too few LEDs for a pose of its own (2-4): each dot pulls the estimate so
 	// that its LED lies on the ray. Exposed at host time t. Nothing happens unless at least two dots
 	// agree with the prediction (one dot alone is too easily the wrong LED). Returns dots used.
@@ -228,6 +232,46 @@ public:
 		s_ = st;
 		return used;
 	}
+
+	// A frame with a full fit, given to the filter dot by dot instead of as one finished pose: every
+	// camera's dots are separate measurements, each with its own noise (from its trust), so a camera
+	// fades in and out as the controller crosses its view and there is no handover to jump at. How
+	// uncertain the distance is follows from the rays themselves. The fitted pose (p_origin, R_meas)
+	// is the safety net: used instead (as in Fix) when starting, after a dropout, when the estimate
+	// is far from it, or when most dots don't agree with the estimate.
+	double FixRays(int64_t t, const Dot *dots, int n, const V3 &p_origin, const M3 &R_meas, int leds, int cams,
+	               const V3 *los = nullptr)
+	{
+		size_t k = snaps_.size();
+		while (k > 0 && snaps_[k - 1].t > t) k--;
+		if (!ok_ || k == 0 || n < 4 || resting_) return Fix(t, p_origin, R_meas, leds, cams, los);
+		State st = snaps_[k - 1];
+		const Sample *nx = NextSample(st.t);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w, nx->rest);
+		const double e = nrm(sub(p_origin, sub(st.p, mv(st.R, imu_pos))));
+		if (st.t - last_fix_t_prev_ > 300000 || e > 0.06 || nrm(logso3(mm(tr(st.R), R_meas))) > 0.26)
+			return Fix(t, p_origin, R_meas, leds, cams, los);
+		const int rej = rejected;
+		const int64_t f0 = last_fix_t_, f1 = last_fix_t_prev_;
+		const int used = ApplyDots(st, dots, n);
+		if (used < 3 || used * 10 < (n < kMaxDots ? n : kMaxDots) * 6) {
+			rejected = rej; last_fix_t_ = f0; last_fix_t_prev_ = f1;
+			return Fix(t, p_origin, R_meas, leds, cams, los);
+		}
+		far_count_ = 0;
+		ray_fixes++;
+		snaps_.resize(k - 1);
+		snaps_.push_back(st);
+		for (const Sample &smp : hist_)
+			if (smp.t > t) {
+				Propagate(st, smp.t, smp.a, smp.w, smp.rest);
+				snaps_.push_back(st);
+			}
+		s_ = st;
+		return e;
+	}
+	uint64_t ray_fixes = 0;
+	static constexpr int kMaxDots = 48;
 
 	// Small copy of what's needed to output a pose; cheap to copy, so readers on other threads
 	// never have to wait for a fix's replay.
@@ -527,7 +571,8 @@ private:
 	}
 
 	// residual (2 numbers: the LED's offset from the ray, across it) and its 2x15 Jacobian
-	bool DotRows(const State &s, const Dot &dt, double r[2], double H[2 * 15], double &var) const
+	// n_cam: dots from the same camera in this update (they share cam_sigma)
+	bool DotRows(const State &s, const Dot &dt, int n_cam, double r[2], double H[2 * 15], double &var) const
 	{
 		V3 q = sub(dt.led, imu_pos);
 		V3 w = sub(add(s.p, mv(s.R, q)), dt.o);
@@ -550,8 +595,8 @@ private:
 			for (int j = 0; j < 3; j++)
 				H[i * 15 + 6 + j] = -(b.x * RQ.m[j] + b.y * RQ.m[3 + j] + b.z * RQ.m[6 + j]);
 		}
-		double sg = prm.dot_sigma * range;
-		var = sg * sg;
+		const double trust = dt.trust < 0.02 ? 0.02 : dt.trust > 1 ? 1 : dt.trust;
+		var = (prm.dot_sigma * prm.dot_sigma / trust + n_cam * prm.cam_sigma * prm.cam_sigma) * range * range;
 		return true;
 	}
 	// 2x2 innovation covariance S = H P H^T + var I, and P H^T (15x2)
@@ -582,10 +627,13 @@ private:
 		double r[2], H[2 * 15], var, PHt[15 * 2], Si[4];
 		auto maha = [&](const double *rr) { return rr[0] * (Si[0] * rr[0] + Si[1] * rr[1]) + rr[1] * (Si[2] * rr[0] + Si[3] * rr[1]); };
 		// first: do at least two dots agree with the prediction?
-		bool ok[16] = {false};
-		int agree = 0;
-		for (int i = 0; i < n && i < 16; i++)
-			if (DotRows(s, dots[i], r, H, var) && Innov(s, H, var, PHt, Si) && maha(r) < prm.dot_gate) { ok[i] = true; agree++; }
+		bool ok[kMaxDots] = {false};
+		int agree = 0, nc[kMaxDots] = {0};
+		if (n > kMaxDots) n = kMaxDots;
+		for (int i = 0; i < n; i++)
+			for (int j = 0; j < n; j++) nc[i] += dots[j].cam == dots[i].cam;
+		for (int i = 0; i < n; i++)
+			if (DotRows(s, dots[i], nc[i], r, H, var) && Innov(s, H, var, PHt, Si) && maha(r) < prm.dot_gate) { ok[i] = true; agree++; }
 		if (agree < 2) { rejected++; return 0; }
 		if (resting_) {
 			// Same as a full camera fix: while the IMU says still, a few dots must not walk the pose.
@@ -596,8 +644,8 @@ private:
 			return agree;
 		}
 		int used = 0;
-		for (int i = 0; i < n && i < 16; i++) {
-			if (!ok[i] || !DotRows(s, dots[i], r, H, var) || !Innov(s, H, var, PHt, Si)) continue;
+		for (int i = 0; i < n; i++) {
+			if (!ok[i] || !DotRows(s, dots[i], nc[i], r, H, var) || !Innov(s, H, var, PHt, Si)) continue;
 			if (maha(r) > prm.dot_gate) continue;
 			double K[15 * 2], dx[15];
 			for (int a = 0; a < 15; a++) {

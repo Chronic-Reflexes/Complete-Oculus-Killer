@@ -183,6 +183,40 @@ ConstellationPose ConstellationTracker::Get(int side)
 	return last_[side];
 }
 
+bool ConstellationTracker::LoadCorrections(const std::string &path)
+{
+	FILE *f = std::fopen(path.c_str(), "r");
+	if (!f) return false;
+	double v[5][2];
+	bool ok = true;
+	for (int c = 0; c < 5 && ok; c++)
+		ok = std::fscanf(f, "%lf %lf", &v[c][0], &v[c][1]) == 2 && std::fabs(v[c][0]) <= 0.01 && std::fabs(v[c][1]) <= 0.01;
+	std::fclose(f);
+	if (ok)
+		for (int c = 0; c < 5; c++) { cam_corr_[c][0] = v[c][0]; cam_corr_[c][1] = v[c][1]; }
+	return ok;
+}
+
+void ConstellationTracker::SaveCorrections(const std::string &path) const
+{
+	const std::string tmp = path + ".tmp"; // whole file or nothing
+	FILE *f = std::fopen(tmp.c_str(), "w");
+	if (!f) return;
+	for (int c = 0; c < 5; c++) std::fprintf(f, "%.7f %.7f\n", cam_corr_[c][0], cam_corr_[c][1]);
+	if (std::fclose(f)) return;
+	std::remove(path.c_str());
+	std::rename(tmp.c_str(), path.c_str());
+}
+
+double ConstellationTracker::DotTrust(const Blob &b, int leds_in_cam)
+{
+	// distance to the nearest image edge, as a share of the image's size: 1 across the middle 70%
+	const double ex = std::min(b.u, 639.0 - b.u) / 640.0, ey = std::min(b.v, 479.0 - b.v) / 480.0;
+	double e = std::max(0.0, std::min(1.0, std::min(ex, ey) / 0.15));
+	e = e * e * (3 - 2 * e); // smooth
+	return (0.15 + 0.85 * e) * std::min(1.0, 0.2 + 0.2 * leds_in_cam);
+}
+
 ConstellationTracker::Blob ConstellationTracker::MakeBlob(double u, double v, int ci, int size) const
 {
 	const Cam &c = cams_[ci];
@@ -407,7 +441,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 		}
 	};
 	// Soft handover: each matched dot counts by where it sits in its camera's image (full weight in
-	// the middle, fading to 0.15 within 60 px of the edge, where the lens model is least accurate
+	// the middle 70%, fading to 0.15 at the edge, where the lens model is least accurate
 	// and LEDs get cut off) and by how many of this controller's LEDs that camera sees (a camera
 	// with 1-3 counts less: it is usually about to lose the controller). So a camera's say fades in
 	// and out as the controller crosses into or out of its view, instead of switching on and off.
@@ -421,12 +455,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 		double sum = 0;
 		for (size_t i = 0; i < matches.size(); i++) {
 			const Blob &b = blobs_[matches[i].blob];
-			const double edge = std::min(std::min(b.u, 639.0 - b.u), std::min(b.v, 479.0 - b.v));
-			double e = std::max(0.0, std::min(1.0, edge / 60.0));
-			e = e * e * (3 - 2 * e); // smooth
-			const double w_edge = 0.15 + 0.85 * e;
-			const double w_cam = std::min(1.0, 0.2 + 0.2 * per_cam[b.cam]);
-			wts[i] = w_edge * w_cam;
+			wts[i] = DotTrust(b, per_cam[b.cam]);
 			sum += wts[i];
 		}
 		const double k = matches.size() / sum;
@@ -557,6 +586,7 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 			sx[c] += r[2 * i]; sy[c] += r[2 * i + 1]; n[c]++;
 		}
 		for (int c = 0; c < (int)cams_.size(); c++) ncam += n[c] >= 3;
+		if (ncam >= 2) corr_fits++;
 		if (ncam >= 2)
 			for (int c = 0; c < (int)cams_.size(); c++) {
 				if (n[c] < 3) continue;
@@ -592,6 +622,16 @@ bool ConstellationTracker::Refine(int side, const ConstellationPose &guess, Cons
 	out.leds = (int)matches.size();
 	out.rms_px = rms;
 	out.cams = ncams;
+	out.rays.clear();
+	{
+		int per_cam[8] = {0};
+		for (auto &mt : matches) per_cam[blobs_[mt.blob].cam]++;
+		for (auto &mt : matches) {
+			const Blob &b = blobs_[mt.blob];
+			const Cam &c = cams_[b.cam];
+			out.rays.push_back({c.t_ic, Mv(c.R_ic, b.ray), mt.led, b.cam, soft_handover ? DotTrust(b, per_cam[b.cam]) : 1.0});
+		}
+	}
 	out.cam_mask = 0;
 	for (int q = 0; q < ncams; q++) out.cam_mask |= 1 << cams_used[q];
 	return true;
@@ -921,10 +961,12 @@ void ConstellationTracker::ProcessFrame(const uint8_t *img, int width, int heigh
 		for (auto &cd : cand)
 			if (!taken[cd.blob]) { taken[cd.blob] = 1; pick.push_back((int)(&cd - cand.data())); }
 		if (pick.size() < 2) continue;
+		int per_cam[8] = {0};
+		for (int k : pick) per_cam[blobs_[cand[k].blob].cam]++;
 		for (int k : pick) {
 			const Blob &b = blobs_[cand[k].blob];
 			const Cam &c = cams_[b.cam];
-			dots[s].push_back({c.t_ic, Mv(c.R_ic, b.ray), cand[k].led});
+			dots[s].push_back({c.t_ic, Mv(c.R_ic, b.ray), cand[k].led, b.cam, soft_handover ? DotTrust(b, per_cam[b.cam]) : 1.0});
 			used[cand[k].blob] = 1;
 		}
 		dot_frames[s]++;

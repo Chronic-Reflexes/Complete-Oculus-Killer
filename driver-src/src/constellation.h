@@ -5,6 +5,7 @@
 // First detection uses the controller's own IMU for tilt and searches over heading; after
 // that each frame refines the predicted pose.
 #pragma once
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -16,6 +17,10 @@
 
 struct Mat3d { double m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; };
 
+// one LED dot: camera position, unit ray (headset IMU frame), LED index, camera (calibration index)
+// and how far to trust it (0..1, see DotTrust)
+struct DotObs { Vec3 o, d; int led; int cam = 0; double trust = 1; };
+
 struct ConstellationPose {
 	bool valid = false;
 	int64_t frame_us = 0;      // headset clock
@@ -24,6 +29,7 @@ struct ConstellationPose {
 	int leds = 0;              // LEDs matched
 	double rms_px = 0;
 	int cams = 0;
+	std::vector<DotObs> rays;  // the dots this fit used, for the controller filter
 	int cam_mask = 0;          // which cameras (bit = calibration index: 0 front-left, 1 front-right, 2 side-left, 3 side-right, 4 top)
 };
 
@@ -54,6 +60,11 @@ public:
 	int cent_grow = 100;    // a dot includes neighbouring pixels down to this brightness
 	double cent_sub = 0;    // subtracted from each pixel's brightness before averaging the centre
 	double cam_corr_[8][2] = {{0}}; // per-camera pointing correction (normalized x, y), learned
+	std::atomic<int> corr_fits{0};  // fits the correction has learned from this session
+	// The correction is kept between sessions. Starting from zero every time, the cameras disagreed
+	// again until enough strong multi-camera fits had come in, and controllers jumped between them.
+	bool LoadCorrections(const std::string &path);
+	void SaveCorrections(const std::string &path) const;
 	double cam_err_sum[5] = {0}, cam_err_x[5] = {0}, cam_err_y[5] = {0};
 	int cam_err_n[5] = {0}, cam_solo[5] = {0};
 	uint64_t blob_per_cam[5] = {0};
@@ -66,7 +77,6 @@ public:
 	// After ProcessFrame: a controller with no pose this frame but a predicted one (hint + hint_R,
 	// headset IMU frame) gets the dots found at its predicted LED positions, for the filter to use
 	// directly - only when 2 or more match (one dot alone is too easily the wrong LED).
-	struct DotObs { Vec3 o, d; int led; }; // camera position, unit ray (headset IMU frame), LED index
 	std::vector<DotObs> dots[2];
 	double dot_tol_px = 12.0;
 	bool soft_handover = true; // weight dots by image position and LEDs per camera (see Refine)
@@ -96,6 +106,9 @@ private:
 	};
 	void Log(const char *fmt, ...);
 	void FindBlobs(const uint8_t *img, int width, int height, int stride, const uint16_t exposure[5]);
+	// 0..1: full in the middle of the image, fading to 0.15 over the outer 15% (the lens model is
+	// least accurate there and LEDs get cut off); less for a camera that sees few of the LEDs
+	static double DotTrust(const Blob &b, int leds_in_cam);
 	Blob MakeBlob(double u, double v, int ci, int size) const; // pixel -> blob with its unit ray
 	std::vector<int> core_id; // FindBlobs scratch
 	bool Acquire(int side, const std::vector<int> &cluster, const Mat3d &imu_from_world, const Mat3d &ctrl_world,

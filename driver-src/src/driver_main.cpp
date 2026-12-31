@@ -136,12 +136,15 @@ static void LaunchDeoculusMenu()
 bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out);
 int64_t TouchTimeOffsetUs(void *touch);
 void TouchImu(void *touch, int64_t host_us, const double a[3], const double g[3]);
-void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr);
+// rays: the same frame's LED dots (world), which the filter uses one by one (see ekf::Filter::FixRays)
+void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr,
+              const std::vector<ekf::Filter::Dot> *rays = nullptr);
 // filter-predicted pose (LED-model origin + world <- model rotation); false without a recent fix
 bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]);
 // a few LED dots (world rays + LED positions in the model) for the filter; returns dots used
-int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots);
+int TouchDots(void *touch, int64_t host_us, const std::vector<ekf::Filter::Dot> &dots);
 std::atomic<bool> g_controller_dots{true};
+std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 = every camera's dots go to the filter, 0 = one fitted pose
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
@@ -262,6 +265,8 @@ public:
 			if (ctrls_) {
 				leds_ = std::make_unique<ConstellationTracker>([](const std::string &msg) { Log("%s", msg.c_str()); });
 				if (!leds_->LoadCameras(DriverRoot() + "\\slam\\rifts_calib_5.json")) leds_.reset();
+				if (leds_ && leds_->LoadCorrections(DriverRoot() + "\\slam\\camera_pointing.txt"))
+					Log("[deoculus leds] camera pointing corrections loaded from last time");
 				if (leds_) lights_ = std::make_unique<LightMap>([](const std::string &msg) { Log("%s", msg.c_str()); });
 			}
 			// Room map: recognises the room after the headset was off or SteamVR restarted.
@@ -283,6 +288,8 @@ public:
 	// content = seconds, default 60), controller IMU samples and camera fixes are written to
 	// controllers\\rec_imu.csv and controllers\\rec_fixes.csv.
 	std::atomic<FILE *> rec_fix_{nullptr};
+	std::atomic<FILE *> rec_dots_{nullptr}; // controllers\\rec_dots.csv: the LED dots of those fixes
+	int corr_saved_ = 0;                    // corr_fits when the camera corrections were last saved
 	std::mutex rec_mutex_;
 	std::atomic<bool> rec_head_on_{false};
 	// Pipeline recording: every stage of head tracking, one line per value, for following a single
@@ -430,6 +437,8 @@ public:
 			std::lock_guard<std::mutex> rl(rec_mutex_);
 			std::fclose(rec_fix_.load());
 			rec_fix_ = nullptr;
+			if (rec_dots_) std::fclose(rec_dots_.load());
+			rec_dots_ = nullptr;
 			Log("[deoculus] controller recording done");
 		}
 		if (rec_head_on_ && now > rec_head_until_) {
@@ -519,6 +528,10 @@ public:
 		{
 			std::lock_guard<std::mutex> rl(rec_mutex_);
 			rec_fix_ = rf;
+			if (FILE *df = std::fopen((dir + "\\rec_dots.csv").c_str(), "w")) {
+				std::fprintf(df, "side,host_us,cam,trust,ox,oy,oz,dx,dy,dz,lx,ly,lz\n");
+				rec_dots_ = df;
+			}
 		}
 		rec_until_ = now + std::chrono::seconds(std::max(5, std::min(secs, 300)));
 		Log("[deoculus] controller recording started (%d s)", secs);
@@ -609,10 +622,7 @@ public:
 			if (leds_->dots[sd].size() < 2) continue;
 			void *tp = touch_ptr_[sd].load();
 			if (!tp) continue;
-			std::vector<std::array<Vec3, 3>> dw;
-			for (auto &d : leds_->dots[sd])
-				dw.push_back({Add3(p_imu, MatVec(R_wh, d.o)), MatVec(R_wh, d.d), leds_->LedPos(sd, d.led)});
-			TouchDots(tp, frame_host_us, dw);
+			TouchDots(tp, frame_host_us, WorldDots(sd, leds_->dots[sd], p_imu, R_wh));
 		}
 		if (lights_) {
 			// The light map gets the head position without its own correction (so it measures the
@@ -673,7 +683,18 @@ public:
 				// one camera: tell the filter the line of sight (from the headset, close enough to the
 				// camera), along which this fix's distance is loose
 				Vec3 los{pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z};
-				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, held ? 2 : cp.cams, held ? nullptr : (cp.cams == 1 ? &los : nullptr));
+				std::vector<ekf::Filter::Dot> rays;
+				if (g_camera_blend.load() && !held) rays = WorldDots(sd, cp.rays, p_imu, R_wh);
+				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, held ? 2 : cp.cams, held ? nullptr : (cp.cams == 1 ? &los : nullptr),
+				         rays.empty() ? nullptr : &rays);
+				if (rec_dots_) {
+					// every dot the fit used, for replaying the filter offline
+					std::lock_guard<std::mutex> rl(rec_mutex_);
+					if (rec_dots_)
+						for (const auto &d : WorldDots(sd, cp.rays, p_imu, R_wh))
+							std::fprintf(rec_dots_.load(), "%d,%lld,%d,%.4f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f\n", sd, (long long)frame_host_us, d.cam,
+							             d.trust, d.o.x, d.o.y, d.o.z, d.d.x, d.d.y, d.d.z, d.led.x, d.led.y, d.led.z);
+				}
 			}
 			if (rec_fix_) {
 				std::lock_guard<std::mutex> rl(rec_mutex_);
@@ -701,6 +722,16 @@ public:
 			o.leds = cp.leds;
 		}
 		CamTimes().Add(kCtrlAfter, CamNowUs() - t_after);
+	}
+	// LED dots from the headset IMU frame to the world
+	std::vector<ekf::Filter::Dot> WorldDots(int sd, const std::vector<DotObs> &in, const Vec3 &p_imu, const Mat3d &R_wh)
+	{
+		std::vector<ekf::Filter::Dot> out;
+		for (auto &d : in) {
+			const Vec3 o = Add3(p_imu, MatVec(R_wh, d.o)), r = MatVec(R_wh, d.d), l = leds_->LedPos(sd, d.led);
+			out.push_back({{o.x, o.y, o.z}, {r.x, r.y, r.z}, {l.x, l.y, l.z}, d.trust, d.cam});
+		}
+		return out;
 	}
 	static Mat3d QuatToMat(const Quat &q)
 	{
@@ -1982,6 +2013,19 @@ public:
 					check_after_on_ = true;
 				}
 			}
+			// Off the head: keep the player where they took it off. Following it meant that wiping the
+			// cameras dragged the body around the room.
+			{
+				double at[3];
+				const bool hold = !worn && worn_spot_.Hold(SteadySeconds(nowc), at);
+				std::lock_guard<std::mutex> lk(hkf_mutex_);
+				if (hold) off_hold_pos_ = {at[0], at[1], at[2]};
+				if (hold != off_hold_) {
+					off_hold_ = hold;
+					Log(hold ? "[deoculus slam] headset off - player kept where it was last worn, %.3f %.3f %.3f"
+					         : "[deoculus slam] headset on - player follows it again", off_hold_pos_.x, off_hold_pos_.y, off_hold_pos_.z);
+				}
+			}
 			if (restart_when_still_ || restart_runaway_) {
 				// Basalt takes "down" from its first moments: starting it while the headset is being
 				// pulled on, or while the head is still swinging, gave it a wrong tilt. Wait until
@@ -2262,7 +2306,7 @@ public:
 		}
 		{
 			const double pp[3] = {pw.x, pw.y, pw.z};
-			worn_spot_.Pose(SteadySeconds(std::chrono::steady_clock::now()), pp, (int)(sp.nfeat[0] + sp.nfeat[1]), worn_prev_);
+			worn_spot_.Pose(SteadySeconds(std::chrono::steady_clock::now()), pp, (int)sp.nfeat[0], (int)sp.nfeat[1], worn_prev_);
 		}
 		Pipe("basalt", t_us, {pw.x, pw.y, pw.z, vw.x, vw.y, vw.z, target.w, target.x, target.y, target.z, (double)dev_->DeviceToHostUs(t_us)});
 		HeadKFMeasure(t_us, pw, vw);
@@ -2541,6 +2585,11 @@ public:
 	bool HeadKFNow(int64_t now_us, Vec3 &p, Vec3 &v)
 	{
 		std::lock_guard<std::mutex> lk(hkf_mutex_);
+		if (off_hold_) {
+			p = off_hold_pos_;
+			v = {0, 0, 0};
+			return true;
+		}
 		if (slam_hold_) {
 			p = slam_hold_pos_;
 			v = {0, 0, 0};
@@ -2627,6 +2676,11 @@ public:
 				    leds_->cam_corr_[0][0] * 190, leds_->cam_corr_[0][1] * 190, leds_->cam_corr_[1][0] * 190, leds_->cam_corr_[1][1] * 190,
 				    leds_->cam_corr_[2][0] * 190, leds_->cam_corr_[2][1] * 190, leds_->cam_corr_[3][0] * 190, leds_->cam_corr_[3][1] * 190,
 				    leds_->cam_corr_[4][0] * 190, leds_->cam_corr_[4][1] * 190);
+				// ~50 fits to settle: keep it once it has learned from clearly more than that
+				if (const int fits = leds_->corr_fits.load(); fits >= 200 && fits - corr_saved_ >= 100) {
+					corr_saved_ = fits;
+					leds_->SaveCorrections(DriverRoot() + "\\slam\\camera_pointing.txt");
+				}
 			}
 		}
 		if (cam_) {
@@ -2853,6 +2907,10 @@ private:
 					if (deg > 180) deg = 180;
 					g_ctrl_rot_deg[s][a] = deg;
 				}
+			double cbl = 1;
+			JsonNumber(j, "camera_blend", cbl);
+			if ((cbl > 0.5) != g_camera_blend.load()) Log("[deoculus] controller cameras: %s", cbl > 0.5 ? "blended in the filter" : "one fitted pose (previous method)");
+			g_camera_blend = cbl > 0.5;
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
 			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
@@ -2935,6 +2993,8 @@ private:
 	bool restart_when_still_ = false, restart_runaway_ = false, check_after_on_ = false, off_pos_ok_ = false;
 	bool slam_hold_ = false;
 	Vec3 slam_hold_pos_{};
+	bool off_hold_ = false; // headset off: the player stays at off_hold_pos_ (worn_spot.h; hkf_mutex_)
+	Vec3 off_hold_pos_{};
 	void BeginSlamHold()
 	{
 		Vec3 held{};
@@ -3182,7 +3242,8 @@ public:
 		std::lock_guard<std::mutex> lk(pub_mutex_);
 		return pub_;
 	}
-	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr)
+	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr,
+	             const std::vector<ekf::Filter::Dot> *rays = nullptr)
 	{
 		std::lock_guard<std::mutex> lk(filt_mutex_);
 		if (!filt_imu_set_ && imu_pos_ok_) { filt_.imu_pos = {imu_pos_.x, imu_pos_.y, imu_pos_.z}; filt_imu_set_ = true; LoadOffsets(); }
@@ -3195,11 +3256,16 @@ public:
 			ekf::Params def;
 			filt_.prm.pos_sigma = def.pos_sigma * sm;
 			filt_.prm.rot_sigma = def.rot_sigma * sm;
+			filt_.prm.dot_sigma = def.dot_sigma * sm;
+			filt_.prm.cam_sigma = def.cam_sigma * sm;
 		}
 		double e = -1;
 		ekf::V3 l3;
 		if (los) l3 = {los->x, los->y, los->z};
-		Blended([&] { e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr); });
+		Blended([&] {
+			if (rays) e = filt_.FixRays(t, rays->data(), (int)rays->size(), {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr);
+			else e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr);
+		});
 		if (e >= 0) {
 			std::lock_guard<std::mutex> lk(pub_mutex_);
 			fe_sum_ += e; fe_n_++; if (e > fe_max_) fe_max_ = e;
@@ -3207,15 +3273,14 @@ public:
 		}
 	}
 	// A frame with only 2-4 of this controller's LEDs: the dots one by one (caller: camera thread)
-	int FiltDots(int64_t t, const std::vector<std::array<Vec3, 3>> &dots)
+	int FiltDots(int64_t t, const std::vector<ekf::Filter::Dot> &d)
 	{
 		std::lock_guard<std::mutex> lk(filt_mutex_);
 		if (!filt_imu_set_ || !filt_.Ok()) return 0;
-		std::vector<ekf::Filter::Dot> d;
-		for (auto &x : dots) d.push_back({{x[0].x, x[0].y, x[0].z}, {x[1].x, x[1].y, x[1].z}, {x[2].x, x[2].y, x[2].z}});
 		{
 			ekf::Params def;
 			filt_.prm.dot_sigma = def.dot_sigma * g_controller_smoothing.load();
+			filt_.prm.cam_sigma = def.cam_sigma * g_controller_smoothing.load();
 		}
 		int used = 0;
 		Blended([&] { used = filt_.FixDots(t, d.data(), (int)d.size()); });
@@ -3806,10 +3871,11 @@ private:
 
 bool TouchPredictAt(void *touch, int64_t host_us, Vec3 *out) { return static_cast<RiftSTouch *>(touch)->PredictAt(host_us, out); }
 bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]) { return static_cast<RiftSTouch *>(touch)->PredictPoseAt(host_us, p, R); }
-int TouchDots(void *touch, int64_t host_us, const std::vector<std::array<Vec3, 3>> &dots) { return static_cast<RiftSTouch *>(touch)->FiltDots(host_us, dots); }
+int TouchDots(void *touch, int64_t host_us, const std::vector<ekf::Filter::Dot> &dots) { return static_cast<RiftSTouch *>(touch)->FiltDots(host_us, dots); }
 int64_t TouchTimeOffsetUs(void *touch) { return static_cast<RiftSTouch *>(touch)->TimeOffsetUs(); }
 void TouchImu(void *touch, int64_t t, const double a[3], const double g[3]) { static_cast<RiftSTouch *>(touch)->FiltImu(t, a, g); }
-void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los); }
+void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los,
+              const std::vector<ekf::Filter::Dot> *rays) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los, rays); }
 
 class Provider : public IServerTrackedDeviceProvider
 {
