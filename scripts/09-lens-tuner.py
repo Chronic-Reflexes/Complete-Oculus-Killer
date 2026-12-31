@@ -227,7 +227,7 @@ class Passthrough:
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATH = os.path.join(HERE, "driver", "deoculus", "tuning.json")
 DEFAULTS = {"ipd_mm": 63.5, "map_scale": 1.0, "map_k1": 0.0, "map_k2": 0.0, "map_shift_y": 0.0, "map_shift_nasal": 0.0, "map_center": 0.0, "prediction_scale": 1.0, "gyro_gain": 1.0, "slam_position": 1,
-            "neck_forward_m": 0.08, "neck_up_m": 0.10, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 0, "controller_dots": 1, "camera_blend": 1, "stick_deadzone": 0.08, "room_map": 1, "light_correction": 0, "eye_forward_m": 0.0, "max_motion_blur_px": 0, "pose_extra_ms": 0, "angular_accel": 1, "slam_orientation": 1, "head_filter": 1, "head_filter_accel_noise": 0.1, "head_filter_camera_noise_mm": 3.0, "head_filter_look_noise_mm": 25.0, "camera_time_offset_ms": 0,
+            "neck_forward_m": 0.08, "neck_up_m": 0.10, "controller_filter": 1, "controller_smoothing": 1.0, "auto_exposure": 1, "slam_mid_exposure": 0, "controller_dots": 1, "camera_blend": 1, "stick_deadzone": 0.08, "hand_tracking": 0, "hand_pitch_deg": 39, "room_map": 1, "light_correction": 0, "eye_forward_m": 0.0, "max_motion_blur_px": 0, "pose_extra_ms": 0, "angular_accel": 1, "slam_orientation": 1, "head_filter": 1, "head_filter_accel_noise": 0.1, "head_filter_camera_noise_mm": 3.0, "head_filter_look_noise_mm": 25.0, "camera_time_offset_ms": 0,
             "ctrl_left_rot_x_deg": 0.0, "ctrl_left_rot_y_deg": 0.0, "ctrl_left_rot_z_deg": 0.0,
             "ctrl_right_rot_x_deg": 0.0, "ctrl_right_rot_y_deg": 0.0, "ctrl_right_rot_z_deg": 0.0}
 # Sliders by page: (page, [(key, label, min, max, resolution), ...])
@@ -261,6 +261,8 @@ PAGES = [
         ("controller_filter", "Controller tracking (1 = Kalman filter, 0 = previous method)", 0, 1, 1),
         ("camera_blend", "Blend all cameras in the controller filter (1 = on, 0 = previous method)", 0, 1, 1),
         ("controller_dots", "Frames with only 2-4 LEDs visible (1 = used, 0 = ignored)", 0, 1, 1),
+        ("hand_tracking", "Bare hands while both controllers lie still (1 = on, 0 = off; new and rough)", 0, 1, 1),
+        ("hand_pitch_deg", "Bare hands: pointing direction, up/down (deg)", -30, 90, 1),
         ("stick_deadzone", "Thumbstick dead zone (drift is learned by itself; 0 = no correction)", 0, 0.25, 0.01),
         ("controller_smoothing", "Jitter smoothing (1 = default; higher = smoother, lower = crisper)", 0.3, 4.0, 0.1),
     ]),

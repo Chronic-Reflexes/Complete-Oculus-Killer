@@ -17,6 +17,7 @@
 #include "steady.h"
 #include "worn_spot.h"
 #include "stick_center.h"
+#include "hand_link.h"
 #include "room_map_worker.h"
 #include <array>
 #include <condition_variable>
@@ -98,6 +99,30 @@ static bool FileExistsA(const std::string &path)
 	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// The hand tracking helper (hands\\hand_service.py). Safe to call more than once: it runs only once.
+static void LaunchHandService()
+{
+	const std::string script = DriverRoot() + "\\hands\\hand_service.py";
+	const char *pyw = "C:\\Windows\\pyw.exe";
+	if (!FileExistsA(script) || !FileExistsA(pyw)) {
+		Log("[deoculus hands] can't start: hand_service.py or pyw.exe is missing");
+		return;
+	}
+	const std::string cmd = std::string("cmd.exe /c start \"\" /b \"") + pyw + "\" -3 \"" + script + "\"";
+	std::vector<char> buf(cmd.begin(), cmd.end());
+	buf.push_back('\0');
+	STARTUPINFOA si{};
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi{};
+	if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, DriverRoot().c_str(), &si, &pi)) {
+		Log("[deoculus hands] could not start the helper (%lu)", GetLastError());
+		return;
+	}
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	Log("[deoculus hands] helper started");
+}
+
 // SteamVR dashboard tab + in-headset floor setup. Safe to call more than once:
 // the menu process keeps a named mutex and exits if it is already running.
 static void LaunchDeoculusMenu()
@@ -149,6 +174,8 @@ std::atomic<bool> g_controller_dots{true};
 std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 = every camera's dots go to the filter, 0 = one fitted pose
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
+std::atomic<bool> g_hand_tracking{false}; // tuning.json "hand_tracking" (live): bare hands work while both controllers lie still (hand_link.h)
+std::atomic<double> g_hand_pitch{39}; // tuning.json "hand_pitch_deg" (live): how far up the controller looks in a hand that points ahead
 std::atomic<double> g_stick_deadzone{0.08}; // tuning.json "stick_deadzone" (live): smallest thumbstick dead zone; 0 = raw stick, no drift correction
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
 // Extra rotation of the drawn controller, degrees, in the render-model frame. [side][x, y, z].
@@ -1168,6 +1195,10 @@ public:
 		t_push += (int64_t)std::llround(cam_time_offset_ms_.load() * 1000.0);
 		const int64_t t_push_us = CamNowUs();
 		slam->PushFrames(t_push * 1000, ptrs, 640, 480, 640);
+		if (n >= 2) {
+			std::lock_guard<std::mutex> lk(hands_mutex_);
+			if (hands_.Ok() && hands_.PictureWanted()) hands_.Picture(t_push, ptrs[0], ptrs[1]);
+		}
 		if (room_ && room_on_.load() && n >= 2 && room_->WantFrame(t_push, dev_->GetState().worn)) room_->Offer(t_push, ptrs[0], ptrs[1]);
 		CamTimes().Add(kSlamPush, CamNowUs() - t_push_us);
 		Pipe("frame", frame_us, {(double)t_push, (double)m.slam_exposure[3], (double)m.slam_exposure[2]});
@@ -1965,6 +1996,76 @@ public:
 		const roommap::V3 off = to - roommap::RotY(slam_yaw_) * p;
 		slam_pos_off_ = {off.x, off.y, off.z};
 	}
+	// ---- hand tracking (hand_link.h) ---- called every RunFrame, before the controllers' Update
+	void UpdateHands()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		std::lock_guard<std::mutex> lk(hands_mutex_);
+		if (!g_hand_tracking.load() || !ctrls_) {
+			if (hands_.Ok()) {
+				hands_.Close();
+				hands_on_ = false;
+				Log("[deoculus hands] off");
+			}
+			return;
+		}
+		if (!hands_.Ok()) {
+			if (now - hands_try_ < std::chrono::seconds(10)) return;
+			hands_try_ = now;
+			if (!hands_.Open()) { Log("[deoculus hands] no shared memory"); return; }
+#if defined(_WIN32)
+			LaunchHandService();
+#endif
+		}
+		hands_.Alive();
+		// Both controllers put down: lying still, nothing pressed, no finger on them (or switched off).
+		bool down = true;
+		for (int s = 0; s < 2; s++) {
+			const ControllerState c = ctrls_->Get(s);
+			down = down && (!c.online || (c.still && c.buttons == 0 && (c.fingers & 0x0f) == 0));
+		}
+		if (!down) hands_down_since_ = now;
+		const bool on = down && now - hands_down_since_ > std::chrono::seconds(2) && dev_ && dev_->GetState().worn && hands_.HelperAlive();
+		if (on != hands_on_) {
+			hands_on_ = on;
+			hands_.Want(on);
+			hand_[0] = hand_[1] = hands::Smooth();
+			Log("[deoculus hands] %s", on ? "controllers are down - looking for bare hands" : "back to the controllers");
+		}
+		int64_t t_us;
+		hands::Raw raw[2];
+		if (!hands_.Take(&t_us, raw) || !on) return;
+		Quat qh;
+		if (!dev_->OrientationAt(t_us, &qh)) return;
+		const int64_t host = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() - (dev_->LastImuDeviceUs() - t_us);
+		Vec3 head;
+		if (!HeadPosAt(host, &head)) return;
+		const Vec3 o = Add3(head, MatVec(QuatToMat(qh), {dev_->device_from_imu_t[0], dev_->device_from_imu_t[1], dev_->device_from_imu_t[2]}));
+		const hands::Q q{qh.w, qh.x, qh.y, qh.z};
+		for (int s = 0; s < 2; s++) {
+			hands::V p;
+			hands::Q r;
+			if (!raw[s].found || !hands::AsController(raw[s], s, g_hand_pitch.load(), &p, &r)) continue;
+			hand_[s].Add(host, hands::V{o.x, o.y, o.z} + hands::Rot(q, p), hands::Mul(q, r), raw[s]);
+		}
+	}
+	// The hand standing in for this controller. False: the controller itself counts. *seen: false once
+	// the hand has been out of sight for half a second.
+	bool HandFor(int side, hands::Smooth *h, bool *seen)
+	{
+		std::lock_guard<std::mutex> lk(hands_mutex_);
+		if (!hands_on_ || !hand_[side].ok) return false;
+		*h = hand_[side];
+		const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		*seen = now - h->t < 500000;
+		return true;
+	}
+
+	std::mutex hands_mutex_;
+	hands::Link hands_;
+	hands::Smooth hand_[2];
+	bool hands_on_ = false;
+	std::chrono::steady_clock::time_point hands_try_{}, hands_down_since_ = std::chrono::steady_clock::now();
 	WornSpot worn_spot_;
 	static double SteadySeconds(std::chrono::steady_clock::time_point t)
 	{
@@ -2955,6 +3056,11 @@ private:
 			double sdz = 0.08;
 			JsonNumber(j, "stick_deadzone", sdz);
 			g_stick_deadzone = std::max(0.0, std::min(0.25, sdz));
+			double ht = 0, hp = 39;
+			JsonNumber(j, "hand_tracking", ht);
+			JsonNumber(j, "hand_pitch_deg", hp);
+			g_hand_tracking = ht > 0.5;
+			g_hand_pitch = std::max(-90.0, std::min(90.0, hp));
 			double lc = 0; // off by default: its corrections made the head position bounce
 			JsonNumber(j, "light_correction", lc);
 			if ((lc > 0.5) != g_light_correction.load()) Log("[deoculus lights] head drift correction from room lights: %s", lc > 0.5 ? "on" : "off");
@@ -3518,6 +3624,14 @@ public:
 	void Update()
 	{
 		if (id_ == k_unTrackedDeviceIndexInvalid) return;
+		{
+			hands::Smooth h;
+			bool seen;
+			if (hmd_->HandFor(side_, &h, &seen)) {
+				UpdateFromHand(h, seen);
+				return;
+			}
+		}
 		ControllerState st = hmd_->Controllers()->Get(side_);
 		DriverPose_t head = hmd_->HeadPose();
 		Quat hq{head.qRotation.w, head.qRotation.x, head.qRotation.y, head.qRotation.z};
@@ -3798,6 +3912,42 @@ public:
 	}
 
 private:
+	// A bare hand in place of this controller (hand_link.h): pinch = trigger, fist = grip.
+	void UpdateFromHand(const hands::Smooth &h, bool seen)
+	{
+		const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		DriverPose_t p = last_pose_;
+		p.qWorldFromDriverRotation.w = p.qDriverFromHeadRotation.w = 1;
+		p.deviceIsConnected = true;
+		p.poseIsValid = seen;
+		p.result = seen ? TrackingResult_Running_OK : TrackingResult_Running_OutOfRange;
+		p.poseTimeOffset = 0;
+		const hands::V at = h.At(now);
+		p.vecPosition[0] = at.x; p.vecPosition[1] = at.y; p.vecPosition[2] = at.z;
+		p.qRotation.w = h.q.w; p.qRotation.x = h.q.x; p.qRotation.y = h.q.y; p.qRotation.z = h.q.z;
+		p.vecVelocity[0] = seen ? h.v.x : 0; p.vecVelocity[1] = seen ? h.v.y : 0; p.vecVelocity[2] = seen ? h.v.z : 0;
+		for (int i = 0; i < 3; i++) p.vecAngularVelocity[i] = p.vecAcceleration[i] = p.vecAngularAcceleration[i] = 0;
+		VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+
+		auto in = VRDriverInput();
+		const bool sure = seen && h.Settled();
+		const float grip = sure ? Clamp01(h.grip) : 0, trig = sure ? Clamp01(h.trigger) : 0;
+		// pressed and let go at different points, or a wavering finger would click over and over
+		hand_trig_ = trig > (hand_trig_ ? 0.55f : 0.85f);
+		hand_grip_ = grip > (hand_grip_ ? 0.35f : 0.6f);
+		for (int i : {(int)kA, (int)kAT, (int)kB, (int)kBT, (int)kMenu, (int)kJC}) in->UpdateBooleanComponent(h_[i], false, 0);
+		if (side_ == RiftSControllers::kLeft) in->UpdateBooleanComponent(h_[kSystem], false, 0);
+		in->UpdateScalarComponent(h_[kTrig], hand_trig_ ? 1.0f : trig, 0);
+		in->UpdateBooleanComponent(h_[kTrigC], hand_trig_, 0);
+		in->UpdateBooleanComponent(h_[kTrigT], seen && (h.index_bent || trig > 0.2f), 0);
+		in->UpdateScalarComponent(h_[kGrip], hand_grip_ ? 1.0f : grip, 0);
+		in->UpdateBooleanComponent(h_[kGripC], hand_grip_, 0);
+		in->UpdateScalarComponent(h_[kJX], 0, 0);
+		in->UpdateScalarComponent(h_[kJY], 0, 0);
+		in->UpdateBooleanComponent(h_[kJT], seen && h.thumb_down, 0);
+	}
+	bool hand_trig_ = false, hand_grip_ = false;
+
 	// Thumbstick drift (stick_center.h), learned per controller and kept in controllers\stick_<id>.txt
 	StickCenter stick_fix_;
 	uint64_t stick_id_ = 0;
@@ -3996,9 +4146,13 @@ public:
 	{
 		if (hmd_) {
 			hmd_->RunFrame();
+			hmd_->UpdateHands();
 			if (auto *cs = hmd_->Controllers()) {
 				for (int side = 0; side < 2; side++) {
-					if (!touch_[side] && cs->Get(side).online) {
+					hands::Smooth hs;
+					bool hseen;
+					// a hand can be there before its controller was ever switched on
+					if (!touch_[side] && (cs->Get(side).online || hmd_->HandFor(side, &hs, &hseen))) {
 						touch_[side] = std::make_unique<RiftSTouch>(side, hmd_);
 						hmd_->touch_ptr_[side] = touch_[side].get();
 						VRServerDriverHost()->TrackedDeviceAdded(side == 0 ? "DEOCULUS-TOUCH-L" : "DEOCULUS-TOUCH-R",
