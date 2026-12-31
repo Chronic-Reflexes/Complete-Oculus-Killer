@@ -109,6 +109,9 @@ struct Params {
 	double label_tol = 0.005;    // telling LEDs apart: dots must agree with one shared shift this well (m)
 	double label_reach = 0.05;   // largest such shift (m)
 	double label_margin = 0.010; // a rival assignment must need this much more shift (m)
+	double odd_m = 0.03;         // weak fits this far off, all in the same place, for
+	int odd_frames = 12;          // this many frames in a row (half with two cameras): believe them
+	double strong_rms = 0.9, sharp_rms = 0.6, strong_turn = 0.26; // which fits are believed at once (px, px, rad)
 	double weak_turn = 0.17;     // a weak fit may differ this much from the gyro's rotation (rad)
 	int64_t weak_wait_us = 300000; // coast this long before a weak fit's own pose is taken
 	double mono_depth_k = 0.02;  // one-camera fix: distance noise = k * range^2 (m; 5 mm at 0.5 m, 2 cm at 1 m).
@@ -345,7 +348,7 @@ public:
 	double FixFrame(int64_t t, const Dot *dots, int n, const V3 &p_origin, const M3 &R_meas, int leds, int cams, double rms,
 	                const V3 *los = nullptr)
 	{
-		const bool strong = (leds >= 8 && rms < 1.2) || (leds >= 7 && rms < 0.75) || (cams >= 2 && leds >= 10 && rms < 2.2);
+		const bool strong = (leds >= 8 && rms < prm.strong_rms) || (leds >= 7 && rms < 0.75) || (leds >= 6 && rms < prm.sharp_rms) || (cams >= 2 && leds >= 11 && rms < 2.2);
 		if (!ok_ || resting_ || led_model.empty()) return FixRays(t, dots, n, p_origin, R_meas, leds, cams, los);
 		size_t k = snaps_.size();
 		while (k > 0 && snaps_[k - 1].t > t) k--;
@@ -358,21 +361,33 @@ public:
 		if (strong) {
 			const int r0 = rejected, l0 = relocks;
 			const double res = FixRays(t, dots, n, p_origin, R_meas, leds, cams, los);
-			if (rejected > r0 && relocks == l0) {
-				// the estimate, not this fit, is what's wrong: start again here (keeping the speed)
+			// (a wrong assignment can look strong too, but then it is turned: leave that to FixRays,
+			// which wants it three times in a row)
+			if (rejected > r0 && relocks == l0 && turn < prm.strong_turn) {
+				// the estimate, not this fit, is what's wrong: start again here
 				rejected = r0;
 				strong_relocks++;
-				far_count_ = 0;
-				keep_bg_ = st.bg; keep_ba_ = st.ba;
-				Init(t, p_origin, R_meas);
-				for (const Sample &smp : hist_)
-					if (smp.t > s_.t) {
-						Propagate(s_, smp.t, smp.a, smp.w, smp.rest);
-						snaps_.push_back(s_);
-					}
+				Restart(t, st, p_origin, R_meas);
 			}
 			last_strong_t_ = t;
+			odd_n_ = 0;
 			return res;
+		}
+		// Wrong assignments scatter; if weak fits keep naming the same other place with the right
+		// rotation, it is the estimate that settled on a wrong assignment.
+		const V3 odd = sub(p_origin, sub(st.p, mv(st.R, imu_pos)));
+		if (e > prm.odd_m && turn < prm.weak_turn && rms < 1.5) {
+			odd_n_ = odd_n_ > 0 && t - odd_t_ < 150000 && nrm(sub(odd, odd_)) < 0.5 * prm.odd_m ? odd_n_ + 1 : 1;
+			odd_ = odd;
+			odd_t_ = t;
+			if (odd_n_ >= (cams >= 2 ? prm.odd_frames / 2 : prm.odd_frames)) {
+				odd_n_ = 0;
+				odd_relocks++;
+				Restart(t, st, p_origin, R_meas);
+				return e;
+			}
+		} else {
+			odd_n_ = 0;
 		}
 		if (t - last_fix_t_prev_ <= prm.weak_wait_us) {
 			static thread_local Dot d2[kMaxDots];
@@ -382,10 +397,25 @@ public:
 			return e;
 		}
 		// Out of sight for a while: a weak fit has to do, if it at least agrees about the rotation
-		if (turn > prm.weak_turn && t - last_strong_t_ < 3000000) { weak_skipped++; return e; }
+		if (turn > prm.weak_turn && t - last_fix_t_prev_ < 2 * prm.weak_wait_us) { weak_skipped++; return e; }
 		return Fix(t, p_origin, R_meas, leds, cams, los);
 	}
-	int64_t last_strong_t_ = 0;
+	// start again at this pose, keeping the learned sensor offsets
+	void Restart(int64_t t, const State &from, const V3 &p_origin, const M3 &R_meas)
+	{
+		far_count_ = 0;
+		keep_bg_ = from.bg; keep_ba_ = from.ba;
+		Init(t, p_origin, R_meas);
+		last_fix_t_ = last_fix_t_prev_ = t;
+		for (const Sample &smp : hist_)
+			if (smp.t > s_.t) {
+				Propagate(s_, smp.t, smp.a, smp.w, smp.rest);
+				snaps_.push_back(s_);
+			}
+	}
+	int64_t last_strong_t_ = 0, odd_t_ = 0;
+	V3 odd_;
+	int odd_n_ = 0, odd_relocks = 0;
 	uint64_t ray_fixes = 0;
 	static constexpr int kMaxDots = 48;
 
