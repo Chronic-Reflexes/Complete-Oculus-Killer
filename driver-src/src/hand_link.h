@@ -1,8 +1,8 @@
 // Hand tracking, driver side: pictures out to the helper process (driver/deoculus/hands/hand_service.py),
 // finger joints back, and what a hand is as a controller.
 //
-// Bare hands take the place of the Touch controllers while both lie still: same devices, so every game's
-// bindings go on working. Pinch = trigger, fist = grip. Picking a controller up ends it at once.
+// Bare hands take the place of the Touch controllers whenever the cameras see them and no controller is
+// in use: same devices, so every game's bindings go on working. Pinch = trigger, fist = grip.
 //
 // Shared memory "deoculus_hands" (little-endian): 0 u32 magic, 4 u32 version, 8 u32 picture number (odd
 // while writing), 12 u32 hands wanted, 16 i64 picture time (device clock, us), 24 u64 helper alive (ms),

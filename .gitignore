@@ -57,3 +57,4 @@ driver/deoculus/slam/room-log.txt
 driver/deoculus/hands/hands-log.txt
 driver/deoculus/hands/__pycache__/
 driver/deoculus/record_hands
+driver/deoculus/hands/driver-log.txt

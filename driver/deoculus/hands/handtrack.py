@@ -300,7 +300,7 @@ def gestures(X):
 class Follower:
     """Hands over a sequence of pictures: follow the known ones, search one view per picture for more."""
     def __init__(self, hands):
-        self.h, self.known, self.lost, self.view, self.n = hands, [], [], 0, 0
+        self.h, self.known, self.lost, self.view, self.n, self.empty = hands, [], [], 0, 0, 0
 
     def step(self, imgs, t):
         """imgs: front-left, front-right; t: seconds. -> [left or None, right or None]"""
@@ -322,7 +322,8 @@ class Follower:
             h["step"] = np.clip(move, -.08, .08)*.7 if dt < .2 else 0
             kept.append(h)
         self.n += 1
-        if not kept or (len(kept) < 2 and self.n % 3 == 0):
+        self.empty = 0 if kept else self.empty+1  # nothing for a while: search less, it costs the game time
+        if (not kept and (self.empty < 60 or self.n % 3 == 0)) or (len(kept) == 1 and self.n % 3 == 0):
             for h in self.h.process(imgs, .55, .6, [self.view]):
                 if len(kept) < 2 and all(np.linalg.norm(h["joints"].mean(0)-q["joints"].mean(0)) > .08 for q in kept):
                     h["t"], h["votes"], h["seen"] = t, h["right"]-.5, 1

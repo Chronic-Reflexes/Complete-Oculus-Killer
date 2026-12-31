@@ -261,7 +261,7 @@ PAGES = [
         ("controller_filter", "Controller tracking (1 = Kalman filter, 0 = previous method)", 0, 1, 1),
         ("camera_blend", "Blend all cameras in the controller filter (1 = on, 0 = previous method)", 0, 1, 1),
         ("controller_dots", "Frames with only 2-4 LEDs visible (1 = used, 0 = ignored)", 0, 1, 1),
-        ("hand_tracking", "Bare hands while both controllers lie still (1 = on, 0 = off; new and rough)", 0, 1, 1),
+        ("hand_tracking", "Bare hands when no controller is in use (1 = on, 0 = off; new and rough)", 0, 1, 1),
         ("hand_pitch_deg", "Bare hands: pointing direction, up/down (deg)", -30, 90, 1),
         ("stick_deadzone", "Thumbstick dead zone (drift is learned by itself; 0 = no correction)", 0, 0.25, 0.01),
         ("controller_smoothing", "Jitter smoothing (1 = default; higher = smoother, lower = crisper)", 0.3, 4.0, 0.1),

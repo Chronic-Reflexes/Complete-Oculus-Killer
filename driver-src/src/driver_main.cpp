@@ -174,7 +174,7 @@ std::atomic<bool> g_controller_dots{true};
 std::atomic<bool> g_camera_blend{true}; // tuning.json "camera_blend" (live): 1 = every camera's dots go to the filter, 0 = one fitted pose
 std::atomic<bool> g_light_correction{false}; // tuning.json "light_correction" (live): room lights correct head drift // tuning.json "controller_dots" (live): use frames with 2-4 LEDs
 bool g_controller_filter = true; // tuning.json "controller_filter" (live)
-std::atomic<bool> g_hand_tracking{false}; // tuning.json "hand_tracking" (live): bare hands work while both controllers lie still (hand_link.h)
+std::atomic<bool> g_hand_tracking{false}; // tuning.json "hand_tracking" (live): bare hands work whenever the cameras see them and no controller is in use (hand_link.h)
 std::atomic<double> g_hand_pitch{39}; // tuning.json "hand_pitch_deg" (live): how far up the controller looks in a hand that points ahead
 std::atomic<double> g_stick_deadzone{0.08}; // tuning.json "stick_deadzone" (live): smallest thumbstick dead zone; 0 = raw stick, no drift correction
 std::atomic<double> g_controller_smoothing{1.0}; // tuning.json "controller_smoothing" (live): scales how little a camera fix counts
@@ -2004,7 +2004,7 @@ public:
 		if (!g_hand_tracking.load() || !ctrls_) {
 			if (hands_.Ok()) {
 				hands_.Close();
-				hands_on_ = false;
+				hands_on_ = hands_look_ = false;
 				Log("[deoculus hands] off");
 			}
 			return;
@@ -2018,23 +2018,58 @@ public:
 #endif
 		}
 		hands_.Alive();
-		// Both controllers put down: lying still, nothing pressed, no finger on them (or switched off).
-		bool down = true;
+		// Bare hands count whenever the cameras see them and no controller is in use. In use: the cameras
+		// see its lights and it moves, or something on it was just pressed while no hand was in sight.
+		// (Not "lying still": in a lap or behind the back it always moves a little.)
+		const double dt = std::min(0.1, std::chrono::duration<double>(now - hands_last_).count());
+		hands_last_ = now;
+		const int64_t now_us = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+		const bool in_sight = (hand_[0].ok && now_us - hand_[0].t < 700000) || (hand_[1].ok && now_us - hand_[1].t < 700000);
+		const char *why = nullptr;
 		for (int s = 0; s < 2; s++) {
 			const ControllerState c = ctrls_->Get(s);
-			down = down && (!c.online || (c.still && c.buttons == 0 && (c.fingers & 0x0f) == 0));
+			const bool press = c.online && ((c.buttons & 0x0f) != 0 || c.trigger > 0.5f || c.grip > 0.5f);
+			if (press && !hand_press_[s] && !in_sight) { hands_block_ = now + std::chrono::seconds(3); why = "pressed"; }
+			hand_press_[s] = press;
+			const double w = std::sqrt(c.angular_vel.x * c.angular_vel.x + c.angular_vel.y * c.angular_vel.y + c.angular_vel.z * c.angular_vel.z);
+			hand_turn_[s] += (std::min(w, 5.0) - hand_turn_[s]) * dt / (0.3 + dt);
+			OptPose o;
+			{
+				std::lock_guard<std::mutex> ol(opt_mutex_);
+				o = opt_[s];
+			}
+			if (c.online && !c.still && o.valid && o.leds >= 4 && now - o.host < std::chrono::milliseconds(500) && hand_turn_[s] > 0.2) {
+				hands_block_ = std::max(hands_block_, now + std::chrono::milliseconds(1500));
+				why = "moving in view";
+			}
 		}
-		if (!down) hands_down_since_ = now;
-		const bool on = down && now - hands_down_since_ > std::chrono::seconds(2) && dev_ && dev_->GetState().worn && hands_.HelperAlive();
+		const bool look = now >= hands_block_ && dev_ && dev_->GetState().worn && hands_.HelperAlive();
+		if (look != hands_look_) {
+			hands_look_ = look;
+			hands_.Want(look);
+			hand_[0] = hand_[1] = hands::Smooth();
+			hand_in_[0] = hand_in_[1] = false;
+		}
+		bool on = false;
+		for (int s = 0; s < 2; s++) {
+			if (hand_[s].Settled() && now_us - hand_[s].t < 200000) hand_in_[s] = true;
+			on = on || (look && hand_in_[s] && now_us - hand_[s].t < 3000000);
+		}
 		if (on != hands_on_) {
 			hands_on_ = on;
-			hands_.Want(on);
-			hand_[0] = hand_[1] = hands::Smooth();
-			Log("[deoculus hands] %s", on ? "controllers are down - looking for bare hands" : "back to the controllers");
+			if (!on) hand_in_[0] = hand_in_[1] = false;
+			HandLog(on ? "bare hands take over" : !look ? (why ? std::string("back to the controllers: ") + why : std::string("back to the controllers")) : std::string("no hands in sight - back to the controllers"));
+		}
+		if (now - hands_note_ > std::chrono::seconds(10)) {
+			hands_note_ = now;
+			char b[160];
+			std::snprintf(b, sizeof(b), "looking %d (worn %d, helper %d), left hand %d, right hand %d, controllers turn %.2f %.2f", (int)look,
+			              (int)(dev_ && dev_->GetState().worn), (int)hands_.HelperAlive(), (int)hand_in_[0], (int)hand_in_[1], hand_turn_[0], hand_turn_[1]);
+			HandLog(b);
 		}
 		int64_t t_us;
 		hands::Raw raw[2];
-		if (!hands_.Take(&t_us, raw) || !on) return;
+		if (!hands_.Take(&t_us, raw) || !look) return;
 		Quat qh;
 		if (!dev_->OrientationAt(t_us, &qh)) return;
 		const int64_t host = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() - (dev_->LastImuDeviceUs() - t_us);
@@ -2054,7 +2089,7 @@ public:
 	bool HandFor(int side, hands::Smooth *h, bool *seen)
 	{
 		std::lock_guard<std::mutex> lk(hands_mutex_);
-		if (!hands_on_ || !hand_[side].ok) return false;
+		if (!hands_on_ || !hand_in_[side] || !hand_[side].ok) return false;
 		*h = hand_[side];
 		const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		*seen = now - h->t < 500000;
@@ -2064,8 +2099,19 @@ public:
 	std::mutex hands_mutex_;
 	hands::Link hands_;
 	hands::Smooth hand_[2];
-	bool hands_on_ = false;
-	std::chrono::steady_clock::time_point hands_try_{}, hands_down_since_ = std::chrono::steady_clock::now();
+	bool hands_on_ = false, hands_look_ = false, hand_in_[2] = {}, hand_press_[2] = {};
+	double hand_turn_[2] = {};
+	std::chrono::steady_clock::time_point hands_try_{}, hands_last_{}, hands_block_{}, hands_note_{};
+	void HandLog(const std::string &m) // also hands\\driver-log.txt, new for every start
+	{
+		Log("[deoculus hands] %s", m.c_str());
+		if (FILE *f = std::fopen((DriverRoot() + "\\hands\\driver-log.txt").c_str(), hands_log_new_ ? "w" : "a")) {
+			std::fprintf(f, "%s\n", m.c_str());
+			std::fclose(f);
+		}
+		hands_log_new_ = false;
+	}
+	bool hands_log_new_ = true;
 	WornSpot worn_spot_;
 	static double SteadySeconds(std::chrono::steady_clock::time_point t)
 	{
