@@ -7,6 +7,7 @@ virtual camera aimed at each hand -> the two cameras' rays crossed -> 3D joints 
 Models: Google MediaPipe Hands (Apache-2.0), converted to ONNX. Nothing from Meta.
 """
 import json, os, time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np, cv2, onnxruntime as ort
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +45,14 @@ def load_cams(path, n=2):
     return [Cam(j["T_imu_cam"][i], ks[i]) for i in range(n)]
 
 
+_B = {}
+def _between(size, step):
+    if size not in _B:
+        i = np.arange(size); k = i//step; f = (i % step)/step; B = np.zeros((size, size//step+1), np.float32)
+        B[i, k] = 1-f; B[i, k+1] = f; _B[size] = B
+    return _B[size]
+
+
 class View:
     """Pinhole camera at a real camera's position, any direction: columns = right, down, forward."""
     def __init__(self, fwd, down, fov, size):
@@ -57,7 +66,14 @@ class View:
         d = np.stack([(uv[..., 0]-self.size/2)/self.f, (uv[..., 1]-self.size/2)/self.f, np.ones(uv.shape[:-1])], -1) @ self.A.T
         return d / np.linalg.norm(d, axis=-1, keepdims=True)
 
+    STEP = 8
     def render(self, cam, img):
+        # where each pixel comes from: worked out for every 8th, the rest in between (within 0.05 pixel)
+        n = self.size//self.STEP; g = np.stack(np.meshgrid(np.arange(n+1)*self.STEP+.5, np.arange(n+1)*self.STEP+.5), -1)
+        u, v = cam.project(self.rays(g))
+        if u.min() > -9e3 and self.size == n*self.STEP:
+            B = _between(self.size, self.STEP)
+            return cv2.remap(img, B@u.astype(np.float32)@B.T, B@v.astype(np.float32)@B.T, cv2.INTER_LINEAR, borderValue=0)
         g = np.stack(np.meshgrid(np.arange(self.size)+.5, np.arange(self.size)+.5), -1)
         u, v = cam.project(self.rays(g))
         return cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR, borderValue=0)
@@ -74,6 +90,7 @@ def _anchors():
 
 
 TONE = "log"
+STEP_OK = .04
 PITCH, FOV = [-5, -35, -65], 70
 _clahe = cv2.createCLAHE(2.0, (4, 4))
 def brighten(p):
@@ -83,15 +100,18 @@ def brighten(p):
         return np.clip(np.power(np.clip(p/hi, 0, 1), 0.7)*220, 0, 255).astype(np.uint8)
     if TONE == "raw": return p
     if TONE == "clahe": return _clahe.apply(p)
-    lo = np.percentile(p, 5); q = np.clip(p.astype(np.float32)-lo, 0, None)
-    hi = max(50.0, np.percentile(q, 98.5))
-    q = np.log1p(q/18)/np.log1p(hi/18)
-    return np.clip(q*230, 0, 255).astype(np.uint8)
+    c = np.cumsum(np.bincount(p.reshape(-1), minlength=256))/p.size
+    lo = int(np.searchsorted(c, .05)); hi = max(50, int(np.searchsorted(c, .985))-lo)
+    t = np.log1p(np.clip(np.arange(256)-lo, 0, None)/18)/np.log1p(hi/18)
+    return np.clip(t*230, 0, 255).astype(np.uint8)[p]
 
 
 class Hands:
-    def __init__(self, cams, landmark="full", threads=2, providers=("CPUExecutionProvider",)):
-        o = ort.SessionOptions(); o.intra_op_num_threads = threads
+    def __init__(self, cams, landmark="full", providers=("CPUExecutionProvider",)):
+        o = ort.SessionOptions(); o.intra_op_num_threads = o.inter_op_num_threads = 1
+        # One thread each, several looks side by side. Splitting one look over threads made them wait for each
+        # other on a busy PC: 17 ms and more for what takes 3.
+        self.pool = ThreadPoolExecutor(4)
         m = lambda n: ort.InferenceSession(os.path.join(HERE, "models", n + ".onnx"), o, providers=list(providers))
         self.cams, self.pd, self.lm = cams, m("palm_detection_full"), m("hand_landmark_" + landmark)
         self.anch, self.ms = _anchors(), {"palm": [], "landmark": []}
@@ -152,8 +172,9 @@ class Hands:
 
     def process(self, imgs, thr=0.5, pthr=0.5, views=None):
         found = [[], []]
+        seen = list(self.pool.map(lambda ci: self.palms(ci, imgs[ci], thr, views), (0, 1)))
         for ci in (0, 1):
-            for s, rc, up, size in self.palms(ci, imgs[ci], thr, views):
+            for s, rc, up, size in seen[ci]:
                 l = self.landmarks(ci, imgs[ci], rc, up, size)
                 if l["presence"] < pthr: continue
                 l2 = self.landmarks(ci, imgs[ci], *self.roi(l["rays"]))
@@ -178,16 +199,18 @@ class Hands:
 
     def track(self, imgs, prev, pthr=0.4):
         """Next picture: look where each hand was, no search. Lost hands drop out."""
-        out = []
+        out, jobs = [], []
         for h in prev:
-            l = []
+            l = []; jobs.append(l)
             for ci in (0, 1):
                 q = h["joints"]+h.get("step", 0)-self.cams[ci].p; q /= np.linalg.norm(q, axis=1, keepdims=True)
                 c, up, size = self.roi(q)
                 # a closing fist must not shrink the picture around itself until the wrist is cut off
                 far = np.linalg.norm((h["joints"]-self.cams[ci].p).mean(0))
                 size = max(size, 2.4*h["size"]/max(far, .1))
-                l.append(self.landmarks(ci, imgs[ci], c, up, size*h.get("wider", 1)))
+                l.append(self.pool.submit(self.landmarks, ci, imgs[ci], c, up, size*h.get("wider", 1)))
+        for h, l in zip(prev, jobs):
+            l = [x.result() for x in l]
             p = [x["presence"] for x in l]; n = None
             if min(p) >= pthr: n = self.stereo(*l)
             if n and not .72 < n["palm"]/h["size"] < 1.35: n = None  # hands don't change size
@@ -310,6 +333,7 @@ class Follower:
         kept = []
         for h in sorted(now, key=lambda h: -min(h["was"]["seen"], 30)*h["presence"]):
             w = h.pop("was"); dt = t-w["t"]
+            self.steady(h, w, dt)
             c = h["joints"].mean(0)
             if any(self.same(h, q) for q in kept): continue  # both followed the same hand
             move = c-w["joints"].mean(0)
@@ -342,6 +366,22 @@ class Follower:
         for i, h in enumerate(out):
             if h: h["side"] = i; self.place[i] = (t, h["joints"].mean(0))
         return out
+
+    def steady(self, h, w, dt):
+        """The cameras are close together, so a distance can be 15 cm off for a picture or two. A sudden step
+        in distance alone is held back (the hand slides along the line of sight and stays right in the picture)
+        until the next picture agrees on it."""
+        o = (self.h.cams[0].p+self.h.cams[1].p)/2
+        a, b = np.linalg.norm(w["joints"].mean(0)-o), np.linalg.norm(h["joints"].mean(0)-o)
+        want = a+w.get("away", 0)*dt; off = b-want
+        odd = w.get("odd", 0)
+        if abs(off) < STEP_OK+.8*dt or dt > .25: h["odd"] = 0; k = 1
+        else:
+            h["odd"] = (abs(odd)+1)*np.sign(off) if odd*off >= 0 else np.sign(off)
+            k = 1 if abs(h["odd"]) >= 2 else (want+np.sign(off)*.02)/b
+            if k == 1: h["odd"] = 0
+        if k != 1: h["joints"] = o+(h["joints"]-o)*k
+        h["away"] = 0 if h["odd"] else float(np.clip(.6*w.get("away", 0)+.4*(b*k-a)/max(dt, .01), -1.5, 1.5))
 
     def same(self, a, b, near=.06):
         """One real hand found twice: at the same place, or one behind the other for both cameras."""

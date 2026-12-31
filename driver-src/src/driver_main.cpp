@@ -2020,30 +2020,39 @@ public:
 #endif
 		}
 		hands_.Alive();
-		// Bare hands count whenever the cameras see them and no controller is in use. In use: the cameras
-		// see its lights and it moves, or something on it was just pressed while no hand was in sight.
-		// (Not "lying still": in a lap or behind the back it always moves a little.)
+		// Bare hands count when the cameras see them and no controller is in use. A hand around a controller
+		// looks like a bare hand too, so the controller decides: pressing anything on it, turning it, or its
+		// lights near a hand means it is held. Lying down it is still (0.00-0.02 rad/s); held "still" it
+		// keeps wavering, so it has to rest for a few seconds before hands may take over.
 		const double dt = std::min(0.1, std::chrono::duration<double>(now - hands_last_).count());
 		hands_last_ = now;
 		const int64_t now_us = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
-		const bool in_sight = (hand_[0].ok && now_us - hand_[0].t < 700000) || (hand_[1].ok && now_us - hand_[1].t < 700000);
 		const char *why = nullptr;
 		for (int s = 0; s < 2; s++) {
 			const ControllerState c = ctrls_->Get(s);
+			const auto block = [&](int ms, const char *w) {
+				if (now + std::chrono::milliseconds(ms) > hands_block_) { hands_block_ = now + std::chrono::milliseconds(ms); why = w; }
+			};
 			const bool press = c.online && ((c.buttons & 0x0f) != 0 || c.trigger > 0.5f || c.grip > 0.5f);
-			if (press && !hand_press_[s] && !in_sight) { hands_block_ = now + std::chrono::seconds(3); why = "pressed"; }
+			if (press && !hand_press_[s]) block(4000, "pressed");
 			hand_press_[s] = press;
 			const double w = std::sqrt(c.angular_vel.x * c.angular_vel.x + c.angular_vel.y * c.angular_vel.y + c.angular_vel.z * c.angular_vel.z);
 			hand_turn_[s] += (std::min(w, 5.0) - hand_turn_[s]) * dt / (0.3 + dt);
+			if (!c.online || c.still) continue;
 			OptPose o;
 			{
 				std::lock_guard<std::mutex> ol(opt_mutex_);
 				o = opt_[s];
 			}
-			if (c.online && !c.still && o.valid && o.leds >= 4 && now - o.host < std::chrono::milliseconds(500) && hand_turn_[s] > 0.2) {
-				hands_block_ = std::max(hands_block_, now + std::chrono::milliseconds(1500));
-				why = "moving in view";
+			const bool lights = o.valid && o.leds >= 4 && now - o.host < std::chrono::milliseconds(500);
+			bool held = false;
+			for (const auto &h : real_) {
+				const hands::V m = h.Middle();
+				held = held || (lights && h.ok && now_us - h.t < 500000 && hands::Len(m - hands::V{o.p.x, o.p.y, o.p.z}) < 0.13);
 			}
+			if (hand_turn_[s] > (hands_on_ ? 0.5 : 0.15)) block(hands_on_ ? 4000 : 2500, "moved");
+			else if (lights && hand_turn_[s] > (hands_on_ ? 0.2 : 0.06)) block(4000, "moving in view");
+			else if (held && hand_turn_[s] > 0.03) block(4000, "in a hand");
 		}
 		const bool look = now >= hands_block_ && dev_ && dev_->GetState().worn && hands_.HelperAlive();
 		if (look != hands_look_) {
@@ -3701,11 +3710,12 @@ public:
 	{
 		if (id_ == k_unTrackedDeviceIndexInvalid) return;
 		if (hmd_->RealHands()) {
-			if (!away_) StepBack();
-			away_ = true;
+			// let go of the buttons first, disconnect a few frames later (see RiftSHand::Update)
+			if (away_ == 0) LetGo();
+			if (away_ < 12 && ++away_ == 12) StepBack();
 			return;
 		}
-		away_ = false;
+		away_ = 0;
 		{
 			hands::Smooth h;
 			bool seen;
@@ -3995,13 +4005,16 @@ public:
 
 private:
 	// Bare hands have devices of their own now: this controller is not there, and nothing on it is pressed.
-	bool away_ = false;
+	int away_ = 0; // frames since bare hands took over
 	void StepBack()
 	{
 		DriverPose_t p = {};
 		p.qWorldFromDriverRotation.w = p.qDriverFromHeadRotation.w = p.qRotation.w = 1;
 		p.result = TrackingResult_Running_OutOfRange;
 		VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+	}
+	void LetGo()
+	{
 		auto in = VRDriverInput();
 		for (int i : {(int)kA, (int)kAT, (int)kB, (int)kBT, (int)kMenu, (int)kTrigC, (int)kTrigT, (int)kGripC, (int)kJC, (int)kJT})
 			in->UpdateBooleanComponent(h_[i], false, 0);
@@ -4273,6 +4286,18 @@ public:
 		hands::Hand::Out o;
 		const bool seen = here && hmd_->RealHand(side_, &o);
 		if (!here && !here_) return;
+		// Leaving, or out of sight: let go of everything first and keep the hand where it was for a few
+		// frames. SteamVR misses a release from a device that is gone already, and a pinch on the desktop
+		// view then held the Windows mouse button down for good.
+		if (seen) lost_ = 0;
+		else if (lost_ < kLetGo) {
+			lost_++;
+			LetGo();
+			DriverPose_t p = pose_;
+			for (int i = 0; i < 3; i++) p.vecVelocity[i] = p.vecAngularVelocity[i] = 0;
+			if (p.deviceIsConnected) VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
+			return;
+		}
 		DriverPose_t p = seen ? DriverPose_t{} : pose_; // out of sight: stays where it was, not valid
 		p.qWorldFromDriverRotation.w = p.qDriverFromHeadRotation.w = 1;
 		if (!seen) {
@@ -4305,6 +4330,16 @@ public:
 	}
 
 private:
+	static constexpr int kLetGo = 12;
+	int lost_ = kLetGo;
+	void LetGo()
+	{
+		auto in = VRDriverInput();
+		for (int i = 0; i < 4; i++) in->UpdateScalarComponent(pinch_[i], 0, 0);
+		in->UpdateScalarComponent(grip_, 0, 0);
+		in->UpdateBooleanComponent(point_, false, 0);
+		if (side_ == 0) in->UpdateBooleanComponent(system_, false, 0);
+	}
 	EVRInputError Fingers(const hands::Skeleton &s)
 	{
 		VRBoneTransform_t b[31];

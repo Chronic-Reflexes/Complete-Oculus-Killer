@@ -280,9 +280,9 @@ public:
 			shown_ = 0; // no gliding over from the old place
 		} else {
 			// smooth when still, quick when moving; a moving hand is met where it should be by now
-			v_ = v_ + ((at - seen_at_) * (1 / dt) - v_) * Gain(2, dt);
+			v_ = v_ + ((at - seen_at_) * (1 / dt) - v_) * Gain(3, dt);
 			at_ = at_ + Going() * (0.7 * dt);
-			at_ = at_ + (at - at_) * Gain(0.7 + 14 * Len(Going()), dt);
+			at_ = at_ + (at - at_) * Gain(1.0 + 25 * Len(Going()), dt);
 			const V turn = ToTurn(Mul(f.q, Conj(seen_q_))) * (1 / dt); // in the room
 			w_ = w_ + (turn - w_) * Gain(2, dt);
 			q_ = Norm(Mul(FromTurn(w_ * (0.7 * dt * Clamp(Len(w_) - 0.3))), q_));
@@ -301,6 +301,7 @@ public:
 	}
 
 	// The first moments of a hand coming into view are guesswork: no clicks from those.
+	V Middle() const { return side == 1 ? MirrorX(at_) : at_; } // of the palm, in the room
 	bool Settled() const { return ok && t - since > 400000; }
 
 	// The hand at now_us. head: the headset's place and orientation, for where the hand points.
@@ -375,7 +376,7 @@ public:
 	const V *Joints() const { return solved_; } // seen from the wrist, as a left hand
 	double Length(int finger, int bone) const { return len_[finger][bone]; }
 	double PalmScale() const { return palm_scale_; }
-	static constexpr double kAhead = 0.08, kMove = 0.8, kSpin = 0.5, kGlide = 0.04;
+	static constexpr double kAhead = 0.08, kMove = 0.8, kSpin = 0.5, kGlide = 0.03;
 
 private:
 	static constexpr int kPalm[6] = {0, 1, 5, 9, 13, 17}; // joints that don't move against each other
