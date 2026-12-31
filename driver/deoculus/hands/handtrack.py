@@ -319,7 +319,7 @@ class Follower:
             h["t"], h["votes"], h["seen"] = t, .9*w["votes"]+(h["right"]-.5), w["seen"]+1
             if "side" in w: h["side"] = w["side"]
             h["size"] = w["size"] if h.get("mono") else w["size"]+.05*(h["palm"]-w["size"])
-            h["step"] = np.clip(move, -.08, .08)*.7 if dt < .1 else 0
+            h["step"] = np.clip(move, -.08, .08)*.7 if dt < .2 else 0
             kept.append(h)
         self.n += 1
         if not kept or (len(kept) < 2 and self.n % 3 == 0):

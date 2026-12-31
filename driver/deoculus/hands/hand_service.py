@@ -47,8 +47,8 @@ class Speed:
 
     def add(self, ms, follower):
         self.ms.append(ms)
-        if len(self.ms) < 90: return
-        med = sorted(self.ms)[45]
+        if len(self.ms) < (15 if self.kind == "full" else 90): return  # too slow shows at once
+        med = sorted(self.ms)[len(self.ms)//2]
         log("%.0f ms per picture (%s model), %d hand(s)" % (med, self.kind, len(follower.known)))
         self.ms = []
         if med > 28 and self.kind == "full":
