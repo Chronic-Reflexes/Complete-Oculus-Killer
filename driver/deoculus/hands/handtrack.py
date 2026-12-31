@@ -301,23 +301,25 @@ class Follower:
     """Hands over a sequence of pictures: follow the known ones, search one view per picture for more."""
     def __init__(self, hands):
         self.h, self.known, self.lost, self.view, self.n, self.empty = hands, [], [], 0, 0, 0
+        self.place = [None, None]  # when and where each side was last seen
 
     def step(self, imgs, t):
         """imgs: front-left, front-right; t: seconds. -> [left or None, right or None]"""
         look = self.known+[h for h in self.lost if t-h["t"] < .5]
         now = self.h.track(imgs, look) if look else []
         kept = []
-        for h in now:
+        for h in sorted(now, key=lambda h: -min(h["was"]["seen"], 30)*h["presence"]):
             w = h.pop("was"); dt = t-w["t"]
             c = h["joints"].mean(0)
-            if any(np.linalg.norm(c-q["joints"].mean(0)) < .06 for q in kept): continue  # both followed the same hand
+            if any(self.same(h, q) for q in kept): continue  # both followed the same hand
             move = c-w["joints"].mean(0)
             if np.linalg.norm(move) > .25: continue
             # one camera alone can't keep a hand alive for long
             h["blind"] = w.get("blind", 0)+1 if h.get("mono") else 0
             if h["blind"] > 30: continue
             h["t"], h["votes"], h["seen"] = t, .9*w["votes"]+(h["right"]-.5), w["seen"]+1
-            if "side" in w: h["side"] = w["side"]
+            for k in ("side", "doubt"):
+                if k in w: h[k] = w[k]
             h["size"] = w["size"] if h.get("mono") else w["size"]+.05*(h["palm"]-w["size"])
             h["step"] = np.clip(move, -.08, .08)*.7 if dt < .2 else 0
             kept.append(h)
@@ -325,7 +327,7 @@ class Follower:
         self.empty = 0 if kept else self.empty+1  # nothing for a while: search less, it costs the game time
         if (not kept and (self.empty < 60 or self.n % 3 == 0)) or (len(kept) == 1 and self.n % 3 == 0):
             for h in self.h.process(imgs, .55, .6, [self.view]):
-                if len(kept) < 2 and all(np.linalg.norm(h["joints"].mean(0)-q["joints"].mean(0)) > .08 for q in kept):
+                if len(kept) < 2 and all(not self.same(h, q, .08) for q in kept):
                     h["t"], h["votes"], h["seen"] = t, h["right"]-.5, 1
                     h["size"] = h["palm"]
                     kept.append(h)
@@ -336,14 +338,49 @@ class Follower:
                      not any(np.linalg.norm(h["joints"].mean(0)-q["joints"].mean(0)) < .15 for q in kept)]
         self.lost = self.lost[:2]
         self.known = kept
-        out = [None, None]
-        ready = sorted((h for h in kept if h["seen"] >= 3), key=lambda h: h["votes"])  # not on one lucky picture
-        if len(ready) == 2: out = ready
-        elif ready:
-            # alone, a hand stays the one it was unless the pictures clearly say otherwise
-            h = ready[0]; side = h.get("side")
-            if side is None or abs(h["votes"]) > 2.5: side = int(h["votes"] > 0)
-            out[side] = h
+        out = self.sides([h for h in kept if h["seen"] >= 3], t)  # not on one lucky picture
         for i, h in enumerate(out):
-            if h: h["side"] = i
+            if h: h["side"] = i; self.place[i] = (t, h["joints"].mean(0))
+        return out
+
+    def same(self, a, b, near=.06):
+        """One real hand found twice: at the same place, or one behind the other for both cameras."""
+        A, B = a["joints"], b["joints"]
+        if np.linalg.norm(A.mean(0)-B.mean(0)) < near: return True
+        for c in self.h.cams:
+            u, v = A-c.p, B-c.p; u = u/np.linalg.norm(u, axis=1, keepdims=True); v = v/np.linalg.norm(v, axis=1, keepdims=True)
+            m = u.mean(0); m /= np.linalg.norm(m); n = v.mean(0); n /= np.linalg.norm(n)
+            if np.arccos(np.clip(m@n, -1, 1)) > .5*np.arccos(np.clip(np.r_[u@m, v@n], -1, 1)).max(): return False
+        return True
+
+    def sides(self, hands, t):
+        """Which is left, which is right. A flat palm looks just like the back of the other hand, so the model
+        mixes them up with the palms towards the face, and a swap throws both hands across the room. So: where
+        the hands are counts most, and once decided it stays (also when the arms cross), unless everything has
+        clearly said otherwise for a while."""
+        def score(h):  # > 0: right hand
+            s = h["votes"]+float(np.clip(h["joints"].mean(0)[0]/.04, -6, 6))
+            for i, q in enumerate(self.place):  # came back where that hand just was
+                if q and t-q[0] < 1.5 and np.linalg.norm(h["joints"].mean(0)-q[1]) < .12: s += (3 if i else -3)
+            return s
+        out = [None, None]
+        if len(hands) == 1:
+            h = hands[0]; s = score(h); side = h.get("side")
+            if side is None: side = int(s > 0)
+            elif (s > 0) != bool(side) and abs(s) > 7: h["doubt"] = h.get("doubt", 0)+1
+            else: h["doubt"] = 0
+            if h.get("doubt", 0) > 25: side, h["doubt"] = 1-side, 0
+            out[side] = h
+        elif len(hands) == 2:
+            a, b = hands; sa, sb = a.get("side"), b.get("side")
+            d = b["votes"]-a["votes"]+float(np.clip((b["joints"].mean(0)[0]-a["joints"].mean(0)[0])/.04, -6, 6))  # > 0: b is right
+            if sa is not None and sa != sb: now = sa == 0          # both known, or a known one and a new one
+            elif sb is not None and sa is None: now = sb == 1
+            else: now = d > 0
+            # wrong all along, or a first hand that was guessed wrong
+            sure = 3
+            n = max(a.get("doubt", 0), b.get("doubt", 0))+1 if (d > 0) != now and abs(d) > sure else 0
+            if n > (0 if sa is None or sb is None else 15): now, n = not now, 0
+            a["doubt"] = b["doubt"] = n
+            out = [a, b] if now else [b, a]
         return out
