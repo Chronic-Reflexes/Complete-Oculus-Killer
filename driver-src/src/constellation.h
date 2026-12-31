@@ -82,6 +82,8 @@ public:
 	bool soft_handover = true; // weight dots by image position and LEDs per camera (see Refine)
 	uint64_t dot_frames[2] = {0, 0}, dot_count[2] = {0, 0};
 	Vec3 LedPos(int side, int led) const { return models_[side].p[led]; }
+	int LedCount(int side) const { return models_[side].n; }
+	Vec3 LedNormal(int side, int led) const { return models_[side].nrm[led]; }
 	// After ProcessFrame, for the camera-overlap panel: per controller and camera, how many of its
 	// facing LEDs have a dot within 30 px of where its pose (or the filter's prediction) puts them -
 	// including cameras the fit didn't use (a calibration mismatch keeps their dots out of the fit).

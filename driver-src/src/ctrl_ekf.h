@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <vector>
 
 #include "rest_detect.h"
 
@@ -105,6 +106,11 @@ struct Params {
 	double cam_sigma = 0.003;    // error all dots of one camera share (pointing, lens model; rad): more dots from
 	                             // the same camera don't average it away, a second camera does
 	double dot_gate = 16.0;      // a dot further than this (Mahalanobis, 2 dof) from its LED's prediction is skipped
+	double label_tol = 0.005;    // telling LEDs apart: dots must agree with one shared shift this well (m)
+	double label_reach = 0.05;   // largest such shift (m)
+	double label_margin = 0.010; // a rival assignment must need this much more shift (m)
+	double weak_turn = 0.17;     // a weak fit may differ this much from the gyro's rotation (rad)
+	int64_t weak_wait_us = 300000; // coast this long before a weak fit's own pose is taken
 	double mono_depth_k = 0.02;  // one-camera fix: distance noise = k * range^2 (m; 5 mm at 0.5 m, 2 cm at 1 m).
 	                             // Measured: 2.7 mm (68%) at 0.5 m once the controller-frame crop was right;
 	                             // the large one-camera distance errors before were that crop bug.
@@ -270,6 +276,116 @@ public:
 		s_ = st;
 		return e;
 	}
+	// The controller's LEDs (LED-model frame), for telling them apart from the estimate.
+	struct Led { V3 p, n; };
+	std::vector<Led> led_model;
+	int relabelled = 0, weak_skipped = 0, strong_relocks = 0;
+
+	// Which LED is each dot, judged from the estimate instead of from the fit? With the arm out to
+	// the side one camera sees 4-6 LEDs, and there a wrong assignment fits the image nearly as well
+	// as the right one: recorded fits swung 15-40 cm in distance from frame to frame. The gyro knows
+	// the rotation far better than such a fit, so only a shared shift is left to find: take the
+	// assignment that most dots support with one common shift, and only if no other one competes.
+	int Relabel(const State &s, const Dot *in, int n, Dot *out) const
+	{
+		const int m = (int)led_model.size();
+		if (m == 0) return 0;
+		struct Hyp { int cnt = 0; double shift = 1e9; int lab[kMaxDots]; };
+		if (n > kMaxDots) n = kMaxDots;
+		static thread_local std::vector<V3> off; // dot i, LED j: LED minus nearest point on the ray
+		off.assign((size_t)n * m, V3{1e9, 0, 0});
+		for (int j = 0; j < m; j++) {
+			const V3 w = add(s.p, mv(s.R, sub(led_model[j].p, imu_pos))), nw = mv(s.R, led_model[j].n);
+			for (int i = 0; i < n; i++) {
+				const V3 c = sub(w, in[i].o);
+				const double along = c.x * in[i].d.x + c.y * in[i].d.y + c.z * in[i].d.z;
+				if (along < 0.1 || nw.x * c.x + nw.y * c.y + nw.z * c.z > 0) continue; // faces away
+				off[(size_t)i * m + j] = sub(c, scl(in[i].d, along));
+			}
+		}
+		const double tol = prm.label_tol, reach = prm.label_reach;
+		Hyp best, second;
+		for (int i0 = 0; i0 < n; i0++)
+			for (int j0 = 0; j0 < m; j0++) {
+				const V3 sh = off[(size_t)i0 * m + j0];
+				if (nrm(sh) > reach) continue;
+				Hyp h;
+				uint64_t taken = 0;
+				V3 mean{};
+				for (int i = 0; i < n; i++) {
+					h.lab[i] = -1;
+					double bd = tol;
+					for (int j = 0; j < m; j++) {
+						const double d = nrm(sub(off[(size_t)i * m + j], sh));
+						if (d < bd && !(in[i].cam == in[i0].cam && (taken >> j & 1))) { bd = d; h.lab[i] = j; }
+					}
+					if (h.lab[i] < 0) continue;
+					if (in[i].cam == in[i0].cam) taken |= 1ull << h.lab[i];
+					h.cnt++;
+					mean = add(mean, off[(size_t)i * m + h.lab[i]]);
+				}
+				h.shift = h.cnt ? nrm(scl(mean, 1.0 / h.cnt)) : 1e9;
+				auto better = [](const Hyp &a, const Hyp &b) { return a.cnt != b.cnt ? a.cnt > b.cnt : a.shift < b.shift; };
+				bool same = best.cnt > 0;
+				for (int i = 0; i < n && same; i++) same = h.lab[i] == best.lab[i] || h.lab[i] < 0 || best.lab[i] < 0;
+				if (better(h, best)) { if (!same) second = best; best = h; }
+				else if (!same && better(h, second)) second = h;
+			}
+		if (best.cnt < 3 || best.cnt * 4 < n * 3) return 0;
+		// a rival with as many dots must need a clearly larger shift
+		if (second.cnt >= best.cnt && second.shift < best.shift + prm.label_margin) return 0;
+		int k = 0;
+		for (int i = 0; i < n; i++)
+			if (best.lab[i] >= 0) { out[k] = in[i]; out[k].led = led_model[best.lab[i]].p; k++; }
+		return k;
+	}
+	// One camera frame of the controller, whatever its quality. A strong fit is believed (and puts a
+	// lost filter right at once); a weak one only through its dots, with the labels checked against
+	// the estimate, so it can't throw the controller somewhere else.
+	double FixFrame(int64_t t, const Dot *dots, int n, const V3 &p_origin, const M3 &R_meas, int leds, int cams, double rms,
+	                const V3 *los = nullptr)
+	{
+		const bool strong = (leds >= 8 && rms < 1.2) || (leds >= 7 && rms < 0.75) || (cams >= 2 && leds >= 10 && rms < 2.2);
+		if (!ok_ || resting_ || led_model.empty()) return FixRays(t, dots, n, p_origin, R_meas, leds, cams, los);
+		size_t k = snaps_.size();
+		while (k > 0 && snaps_[k - 1].t > t) k--;
+		if (k == 0) return Fix(t, p_origin, R_meas, leds, cams, los);
+		State st = snaps_[k - 1];
+		const Sample *nx = NextSample(st.t);
+		if (nx && t > st.t) Propagate(st, t, nx->a, nx->w, nx->rest);
+		const double e = nrm(sub(p_origin, sub(st.p, mv(st.R, imu_pos))));
+		const double turn = nrm(logso3(mm(tr(st.R), R_meas)));
+		if (strong) {
+			const int r0 = rejected, l0 = relocks;
+			const double res = FixRays(t, dots, n, p_origin, R_meas, leds, cams, los);
+			if (rejected > r0 && relocks == l0) {
+				// the estimate, not this fit, is what's wrong: start again here (keeping the speed)
+				rejected = r0;
+				strong_relocks++;
+				far_count_ = 0;
+				keep_bg_ = st.bg; keep_ba_ = st.ba;
+				Init(t, p_origin, R_meas);
+				for (const Sample &smp : hist_)
+					if (smp.t > s_.t) {
+						Propagate(s_, smp.t, smp.a, smp.w, smp.rest);
+						snaps_.push_back(s_);
+					}
+			}
+			last_strong_t_ = t;
+			return res;
+		}
+		if (t - last_fix_t_prev_ <= prm.weak_wait_us) {
+			static thread_local Dot d2[kMaxDots];
+			const int m = Relabel(st, dots, n, d2);
+			if (m >= 3 && FixDots(t, d2, m) >= 2) { relabelled++; return e; }
+			weak_skipped++; // coast on the motion sensors
+			return e;
+		}
+		// Out of sight for a while: a weak fit has to do, if it at least agrees about the rotation
+		if (turn > prm.weak_turn && t - last_strong_t_ < 3000000) { weak_skipped++; return e; }
+		return Fix(t, p_origin, R_meas, leds, cams, los);
+	}
+	int64_t last_strong_t_ = 0;
 	uint64_t ray_fixes = 0;
 	static constexpr int kMaxDots = 48;
 

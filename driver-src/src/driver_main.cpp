@@ -138,7 +138,8 @@ int64_t TouchTimeOffsetUs(void *touch);
 void TouchImu(void *touch, int64_t host_us, const double a[3], const double g[3]);
 // rays: the same frame's LED dots (world), which the filter uses one by one (see ekf::Filter::FixRays)
 void TouchFix(void *touch, int64_t host_us, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr,
-              const std::vector<ekf::Filter::Dot> *rays = nullptr);
+              const std::vector<ekf::Filter::Dot> *rays = nullptr, double rms_px = 0,
+              const std::vector<ekf::Filter::Led> *led_model = nullptr);
 // filter-predicted pose (LED-model origin + world <- model rotation); false without a recent fix
 bool TouchPredictPoseAt(void *touch, int64_t host_us, Vec3 *p, double R[9]);
 // a few LED dots (world rays + LED positions in the model) for the filter; returns dots used
@@ -684,9 +685,14 @@ public:
 				// camera), along which this fix's distance is loose
 				Vec3 los{pw.x - p_imu.x, pw.y - p_imu.y, pw.z - p_imu.z};
 				std::vector<ekf::Filter::Dot> rays;
+				std::vector<ekf::Filter::Led> led_model;
+				for (int l = 0; l < leds_->LedCount(sd); l++) {
+					const Vec3 lp = leds_->LedPos(sd, l), ln = leds_->LedNormal(sd, l);
+					led_model.push_back({{lp.x, lp.y, lp.z}, {ln.x, ln.y, ln.z}});
+				}
 				if (g_camera_blend.load() && !held) rays = WorldDots(sd, cp.rays, p_imu, R_wh);
 				TouchFix(tp, frame_host_us, pw, Rw.m, cp.leds, held ? 2 : cp.cams, held ? nullptr : (cp.cams == 1 ? &los : nullptr),
-				         rays.empty() ? nullptr : &rays);
+				         rays.empty() ? nullptr : &rays, cp.rms_px, &led_model);
 				if (rec_dots_) {
 					// every dot the fit used, for replaying the filter offline
 					std::lock_guard<std::mutex> rl(rec_mutex_);
@@ -3243,7 +3249,8 @@ public:
 		return pub_;
 	}
 	void FiltFix(int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los = nullptr,
-	             const std::vector<ekf::Filter::Dot> *rays = nullptr)
+	             const std::vector<ekf::Filter::Dot> *rays = nullptr, double rms_px = 0,
+	             const std::vector<ekf::Filter::Led> *led_model = nullptr)
 	{
 		std::lock_guard<std::mutex> lk(filt_mutex_);
 		if (!filt_imu_set_ && imu_pos_ok_) { filt_.imu_pos = {imu_pos_.x, imu_pos_.y, imu_pos_.z}; filt_imu_set_ = true; LoadOffsets(); }
@@ -3259,11 +3266,12 @@ public:
 			filt_.prm.dot_sigma = def.dot_sigma * sm;
 			filt_.prm.cam_sigma = def.cam_sigma * sm;
 		}
+		if (led_model && filt_.led_model.empty()) filt_.led_model = *led_model;
 		double e = -1;
 		ekf::V3 l3;
 		if (los) l3 = {los->x, los->y, los->z};
 		Blended([&] {
-			if (rays) e = filt_.FixRays(t, rays->data(), (int)rays->size(), {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr);
+			if (rays) e = filt_.FixFrame(t, rays->data(), (int)rays->size(), {p.x, p.y, p.z}, Rm, leds, cams, rms_px, los ? &l3 : nullptr);
 			else e = filt_.Fix(t, {p.x, p.y, p.z}, Rm, leds, cams, los ? &l3 : nullptr);
 		});
 		if (e >= 0) {
@@ -3875,7 +3883,10 @@ int TouchDots(void *touch, int64_t host_us, const std::vector<ekf::Filter::Dot> 
 int64_t TouchTimeOffsetUs(void *touch) { return static_cast<RiftSTouch *>(touch)->TimeOffsetUs(); }
 void TouchImu(void *touch, int64_t t, const double a[3], const double g[3]) { static_cast<RiftSTouch *>(touch)->FiltImu(t, a, g); }
 void TouchFix(void *touch, int64_t t, const Vec3 &p, const double R[9], int leds, int cams, const Vec3 *los,
-              const std::vector<ekf::Filter::Dot> *rays) { static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los, rays); }
+              const std::vector<ekf::Filter::Dot> *rays, double rms_px, const std::vector<ekf::Filter::Led> *led_model)
+{
+	static_cast<RiftSTouch *>(touch)->FiltFix(t, p, R, leds, cams, los, rays, rms_px, led_model);
+}
 
 class Provider : public IServerTrackedDeviceProvider
 {
